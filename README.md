@@ -12,8 +12,9 @@
 
 Publish the layers of your QGIS project across a full spatial data
 infrastructure (SDI): upload vectors to a PostgreSQL/PostGIS database,
-publish the resulting tables and your rasters to GeoServer, register them
-in GeoNode, and keep an inventory of what is where.
+publish the resulting tables and your rasters to GeoServer, describe them
+in GeoNetwork with ISO 19139 metadata (INSPIRE or NEM), and keep an
+inventory of what is where.
 
 This plugin shares patterns — and the same UI design — with its sibling
 [style-reloader-qgis](https://github.com/pepquemen/style-reloader-qgis)
@@ -22,10 +23,10 @@ module).
 
 ## Current status
 
-Eight-tab window sharing the design system of `style-reloader-qgis`:
+Eight-page window sharing the design system of `style-reloader-qgis`:
 
 - **Connection page** — three service blocks (Postgres / GeoServer /
-  GeoNode). Each has a list of saved named connections, a **Manage…**
+  GeoNetwork). Each has a list of saved named connections, a **Manage…**
   dialog (add/edit/delete/set-default) and a **Connect** button.
   Connecting to one service doesn't require the others. All credentials
   are stored encrypted in the QGIS Authentication Manager
@@ -43,13 +44,6 @@ Eight-tab window sharing the design system of `style-reloader-qgis`:
   (user-configurable languages) title/abstract metadata. Optional
   translation assistance via a self-hosted LibreTranslate server
   (configured in Preferences, never required).
-- **GeoNode page** — compares published GeoServer layers against what's
-  already registered in GeoNode, and generates the `updatelayers` command
-  to run on the server (GeoNode's own sync mechanism has no HTTP
-  endpoint, so the plugin can't run it directly).
-- **Sync page** — refreshes derived metadata (bbox, attributes, thumbnail)
-  of already-published layers: immediate REST calls for GeoServer, a
-  generated `sync_geonode_datasets` command for GeoNode.
 - **Rasters page** — publishes raster layers of the project, or GeoTIFF
   files added by hand (e.g. from a NAS), to a chosen GeoServer workspace:
   - optional conversion to **Cloud Optimized GeoTIFF** with GDAL
@@ -69,24 +63,64 @@ Eight-tab window sharing the design system of `style-reloader-qgis`:
     is flagged `actual`. Pixels are never stored in the database;
   - runs as a background `QgsTask` with progress and Cancel.
 
-  Large files go through GeoNode's nginx, so `client_max_body_size` may need
-  raising; for multi-GB rasters copy them to the server (e.g. `rsync` from
-  the NAS) instead.
-- **Inventory page** — read-only overview of the whole SDI. *Postgres by
-  schema* lists every spatial table (from `geometry_columns`), named by its
-  `COMMENT ON TABLE` (or the table code when it has none), with approximate
-  row count, the GeoServer layer(s) publishing it and its status (*Not in
-  GeoServer* / *Not in GeoNode* / *Published*). *GeoServer by workspace*
-  lists every vector layer with its source table and flags *Orphan* (the
-  table no longer exists), *Only in GeoNode*, *Not in GeoNode*, *Disabled*,
-  *SQL view* and *External source* (non-PostGIS store or another database).
-  *Rasters* compares the original repository folder (local disk or NAS),
-  the PostGIS raster catalog and GeoServer's coverage stores, and flags
-  *Not published*, *Original modified* (the file changed after it was
-  published), *Original missing*, *Missing in GeoServer* and *Not
-  catalogued*. Search, status filter chips, CSV export; reading runs in a
-  background `QgsTask`.
+  Large files go through the server's nginx, so `client_max_body_size` may
+  need raising; for multi-GB rasters copy them to the server (e.g. `rsync`
+  from the NAS) instead.
+- **GeoNetwork page** — ISO 19139 metadata records for every published
+  layer (vector and raster), with **INSPIRE** (default) or **NEM**
+  templates. The plugin acts as its own harvester: titles and abstracts
+  per language, keywords, geographic extent, CRS, spatial representation,
+  WMS/WFS/WCS links and dates are read from GeoServer; the rest (lineage,
+  INSPIRE theme, topic categories, temporal extent, resolution, conditions
+  of use) is completed in the form, which lists the mandatory fields still
+  missing. Organisation defaults (contact, licence, identifier namespace,
+  GeoNetwork group, publish to everyone) live in an **Organisation
+  profile**. Bulk actions create the missing records or refresh the
+  automatic fields of existing ones, and **Validate** runs GeoNetwork's
+  own validation. The GeoServer layer can be linked to its record
+  (`metadataLink`, shown in the WMS/WFS capabilities).
+- **Sync page** — after a change in Postgres or a replaced raster:
+  recalculate bbox / reset attributes in GeoServer, **check** which
+  GeoNetwork records are out of date (extent, service links) and
+  **update** their automatic fields.
+- **Inventory page** — read-only overview of the whole SDI, in five views:
+  - *Chain* — one row per table code: PostGIS → GeoServer → GeoNetwork,
+    with GeoServer title/abstract translations per language, the record's
+    standard, languages and validity, and every problem found (*Table
+    deleted*, *Orphan record*, *Not in GeoServer*, *Name ≠ code*, *No
+    metadata*, *Invalid metadata*, *Untranslated*…);
+  - *Postgres* by schema, *GeoServer* by workspace (with translations,
+    default and alternative styles, the OGC services that offer each layer
+    — WMS, WFS, WCS, WMTS — and whether each one is public or needs a
+    login, and whether the layer links to its record), *GeoNetwork* records
+    (code, standard, languages, validity, layer, last change);
+
+    *Public* means the layer appears in the service's GetCapabilities
+    requested anonymously; *private* that it only appears when logged in.
+    Layers still on a built-in GeoServer style (*polygon*, *line*, *point*,
+    *raster*, *generic*) are flagged *Generic style*.
+  - *Rasters* — original repository folder ↔ PostGIS raster catalog ↔
+    GeoServer (*Not published*, *Original modified*, *Original missing*,
+    *Missing in GeoServer*, *Not catalogued*).
+
+  Search, status filter chips, **Ctrl+C** / right-click copy of any cell
+  or row, export of the filtered view to CSV or of every view to an
+  **Excel** workbook (one sheet per view). Reading runs in a background
+  `QgsTask`.
 - **About page** — plugin info, authors and links.
+
+### How the pieces are tied together
+
+- The **table code** is the key of everything: codes are unique in the
+  database, the GeoServer layer is named like its table, and the
+  GeoNetwork record carries `<namespace><code>` as resource identifier
+  (default namespace `https://ide.riscbal.uib.cat/id/`).
+- **GeoNetwork is the single source of metadata.** The plugin keeps no copy
+  of the records: it reads the current XML before editing, checks
+  `changeDate` before saving (and warns if someone changed the record in
+  the meantime), and only replaces the elements it manages — edits made in
+  GeoNetwork's web editor are kept. Automatic updates touch only extent,
+  CRS, links, identifier and dates.
 
 ## Requirements
 
@@ -96,10 +130,8 @@ Eight-tab window sharing the design system of `style-reloader-qgis`:
 - **GeoServer** with REST API access (an administrator account, or a user
   with REST rights on the target workspaces). The *Sync ▸ attributes* reset
   needs **GeoServer ≥ 2.21.2**.
-- **GeoNode** with the REST API v2 (GeoNode 4.x). Registering layers is done
-  with the `updatelayers` / `sync_geonode_datasets` management commands the
-  plugin generates, so you need shell (or `docker exec`) access to the
-  GeoNode server.
+- **GeoNetwork 4.x** with an account that can edit records (Editor in the
+  target group, or Reviewer to publish them to everyone).
 - Optional: a self-hosted [LibreTranslate](https://libretranslate.com/)
   server for metadata translation.
 
@@ -108,7 +140,7 @@ Eight-tab window sharing the design system of `style-reloader-qgis`:
 - Passwords and the LibreTranslate API key are stored encrypted in the
   QGIS Authentication Manager (protected by your QGIS master password);
   only non-sensitive parameters go to QGIS settings.
-- GeoServer and GeoNode use HTTP Basic Auth — **use `https://` URLs**. The
+- GeoServer and GeoNetwork use HTTP Basic Auth — **use `https://` URLs**. The
   plugin warns you before saving a connection over plain `http://`.
 - TLS certificates are always verified.
 
@@ -120,16 +152,15 @@ sdi_publisher/
 │   ├── connection_store.py       # generic multi-connection store (+ QgsAuthManager)
 │   ├── pg_connection.py
 │   ├── geoserver_connection.py   # REST client (requests + Basic Auth)
-│   ├── geonode_connection.py     # REST client (requests + Basic Auth)
-│   ├── geonode_config.py          # GeoNode page options (Docker container…)
+│   ├── geonetwork_connection.py  # GeoNetwork 4 REST client (Basic Auth + XSRF token)
+│   ├── metadata_profile.py        # organisation profile, INSPIRE themes, topic categories
+│   ├── metadata_builder.py        # GeoServer → record fields ("harvester")
+│   ├── iso_metadata.py            # ISO 19139 build / read / partial patch (INSPIRE, NEM)
 │   ├── upload_config.py
 │   ├── uploader.py                # GDAL VectorTranslate upload (+ native fallback)
-│   ├── layer_inventory.py         # shared GeoServer/GeoNode layer listing
-│   ├── ide_inventory.py           # Postgres ↔ GeoServer ↔ GeoNode (+ rasters) cross-check
+│   ├── ide_inventory.py           # Postgres ↔ GeoServer ↔ GeoNetwork (+ rasters) cross-check
 │   ├── raster_tools.py            # COG conversion, raster inspection, Rasters page settings
 │   ├── raster_catalog.py          # PostGIS raster catalog (cataleg_rasters)
-│   ├── command_builder.py         # updatelayers command generator
-│   ├── sync_command_builder.py    # sync_geonode_datasets command generator
 │   ├── language_config.py         # user-configurable metadata languages
 │   ├── available_languages.py     # languages offered in the "add language" menu
 │   ├── translation_glossary.py    # cached translations, consulted before the API
@@ -141,7 +172,9 @@ sdi_publisher/
 │   ├── connection_manager_dialog.py  # reusable manage-connections dialog
 │   ├── postgres_panel.py
 │   ├── geoserver_panel.py
-│   ├── geonode_panel.py
+│   ├── geonetwork_panel.py       # metadata records
+│   ├── metadata_profile_dialog.py
+│   ├── task_helpers.py           # run a function in a QgsTask
 │   ├── sync_panel.py
 │   ├── raster_panel.py
 │   ├── inventory_panel.py
@@ -195,16 +228,18 @@ git archive --format=zip --prefix=sdi_publisher/ -o sdi_publisher.zip HEAD
 
 ## Roadmap
 
-- [x] Multi-service connection model (Postgres / GeoServer / GeoNode) with
+- [x] Multi-service connection model (Postgres / GeoServer / GeoNetwork) with
       saved named connections and encrypted credentials
 - [x] Fast PostGIS upload (GDAL VectorTranslate) with progress/cancel
 - [x] GeoServer publish with already-published detection and multilingual
       metadata
-- [x] GeoNode `updatelayers` command generator
-- [x] Sync tab for bbox/attributes/thumbnail refresh
-- [x] Inventory tab (Postgres ↔ GeoServer ↔ GeoNode cross-check)
+- [x] Sync tab for bbox/attributes refresh
+- [x] Inventory tab (Postgres ↔ GeoServer ↔ GeoNetwork cross-check)
 - [x] Rasters tab: COG conversion, GeoServer upload, PostGIS catalog,
       raster inventory (repository ↔ catalog ↔ GeoServer)
+- [x] GeoNetwork (0.2.0, replaces GeoNode): ISO 19139 INSPIRE/NEM records
+      generated from GeoServer, validation, stale-record detection, chain
+      inventory with Excel export
 - [ ] Publish the QGIS raster style to GeoServer (meanwhile, use
       [Style Reloader](https://github.com/pepquemen/style-reloader-qgis) ≥ 0.1.3)
 - [ ] Move uploads/publishing to a background `QgsTask` so the UI never

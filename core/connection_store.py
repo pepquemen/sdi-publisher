@@ -2,7 +2,7 @@
 Generic multi-connection store.
 
 Manages a named list of saved connections of one service type (Postgres,
-GeoServer or GeoNode), persisted to QgsSettings + QgsAuthManager. Reuses
+GeoServer or GeoNetwork), persisted to QgsSettings + QgsAuthManager. Reuses
 the encrypted-credentials pattern from the sibling plugin,
 style-reloader-qgis: only the non-sensitive parameters and an ``authcfg``
 reference are stored in QgsSettings; the username and password live

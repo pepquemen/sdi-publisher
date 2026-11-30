@@ -720,8 +720,8 @@ class GeoServerPanel(QWidget):
 
         ws = self.current_workspace()
         ds = self.current_datastore()
-        # The source schema is added as a keyword (GeoNode's updatelayers
-        # imports GeoServer keywords into the dataset).
+        # The source schema is added as a keyword (it is carried into the
+        # GeoNetwork record with the other GeoServer keywords).
         schema_kw = self._ds_schema or self.current_schema()
         results = []
 

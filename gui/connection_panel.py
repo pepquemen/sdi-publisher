@@ -1,5 +1,5 @@
 """
-Connection page — three service blocks (Postgres / GeoServer / GeoNode).
+Connection page — three service blocks (Postgres / GeoServer / GeoNetwork).
 
 Each block shows the current status, a dropdown of saved named
 connections, a "Manage…" button (opens the reusable
@@ -17,10 +17,10 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from ..core.connection_store import ConnectionStore
-from ..core import pg_connection, geoserver_connection, geonode_connection
+from ..core import pg_connection, geoserver_connection, geonetwork_connection
 from ..core.pg_connection import PgConnection
 from ..core.geoserver_connection import GeoServerConnection
-from ..core.geonode_connection import GeoNodeConnection
+from ..core.geonetwork_connection import GeoNetworkConnection
 from .connection_manager_dialog import ConnectionManagerDialog
 from .icons import themed_icon
 from .styles import SUCCESS, DANGER
@@ -28,11 +28,11 @@ from .styles import SUCCESS, DANGER
 # Service identifiers used across the plugin.
 POSTGRES = "postgres"
 GEOSERVER = "geoserver"
-GEONODE = "geonode"
+GEONETWORK = "geonetwork"
 
 
 class _ServiceBlock(QWidget):
-    """One Postgres/GeoServer/GeoNode block on the Connection page."""
+    """One Postgres/GeoServer/GeoNetwork block on the Connection page."""
 
     connected = pyqtSignal(str, str, object)   # service, label, connection
     status_changed = pyqtSignal(str, str)      # service, state
@@ -147,8 +147,8 @@ class ConnectionPanel(QWidget):
             geoserver_connection.AUTH_PREFIX
         )
         self.gn_store = ConnectionStore(
-            geonode_connection.SETTINGS_GROUP, GeoNodeConnection,
-            geonode_connection.AUTH_PREFIX
+            geonetwork_connection.SETTINGS_GROUP, GeoNetworkConnection,
+            geonetwork_connection.AUTH_PREFIX
         )
 
         self._header = None
@@ -172,7 +172,7 @@ class ConnectionPanel(QWidget):
 
     @staticmethod
     def _make_gn(name, v):
-        return GeoNodeConnection(
+        return GeoNetworkConnection(
             name=name, url=v.get("url", ""), user=v.get("user", ""), password=v.get("password", ""),
         )
 
@@ -187,7 +187,7 @@ class ConnectionPanel(QWidget):
         layout.addWidget(title)
 
         subtitle = QLabel(
-            "Manage and connect to your PostgreSQL, GeoServer and GeoNode "
+            "Manage and connect to your PostgreSQL, GeoServer and GeoNetwork "
             "services. Connecting to one doesn't require the others."
         )
         subtitle.setProperty("role", "subtitle")
@@ -215,8 +215,8 @@ class ConnectionPanel(QWidget):
             url_fields("https://host/geoserver"), self._make_gs, self
         )
         self.gn_block = _ServiceBlock(
-            GEONODE, "GeoNode", self.gn_store,
-            url_fields("https://geonode.host"), self._make_gn, self
+            GEONETWORK, "GeoNetwork", self.gn_store,
+            url_fields("https://host/geonetwork"), self._make_gn, self
         )
 
         for block in (self.pg_block, self.gs_block, self.gn_block):
@@ -237,7 +237,7 @@ class ConnectionPanel(QWidget):
         lbl.setProperty("role", "section")
         row.addWidget(lbl)
 
-        for service, text in ((POSTGRES, "Postgres"), (GEOSERVER, "GeoServer"), (GEONODE, "GeoNode")):
+        for service, text in ((POSTGRES, "Postgres"), (GEOSERVER, "GeoServer"), (GEONETWORK, "GeoNetwork")):
             label = QLabel(f"○ {text}")
             label.setStyleSheet("color: palette(mid);")
             self._header_labels[service] = (label, text)

@@ -2,7 +2,7 @@
 Reusable "Manage connections" dialog.
 
 A single component instantiated once per service (Postgres / GeoServer /
-GeoNode). It lists the saved connections of a ConnectionStore and lets the
+GeoNetwork). It lists the saved connections of a ConnectionStore and lets the
 user add, edit, delete and mark a default one. The add/edit form is
 described declaratively by ``field_specs`` so the same dialog serves every
 service without triplicating UI code.
@@ -370,5 +370,5 @@ class _ConnectionFormDialog(QDialog):
 
 
 def _is_plain_http(values):
-    """True when a URL-based connection (GeoServer/GeoNode) uses http://."""
+    """True when a URL-based connection (GeoServer/GeoNetwork) uses http://."""
     return str(values.get("url") or "").strip().lower().startswith("http://")

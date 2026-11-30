@@ -65,7 +65,7 @@ class AboutPanel(QWidget):
         lbl_desc = QLabel(
             "A QGIS plugin to upload project layers\n"
             "to PostgreSQL/PostGIS, and publish them\n"
-            "to GeoServer and GeoNode."
+            "to GeoServer and describe them in GeoNetwork."
         )
         lbl_desc.setAlignment(Qt.AlignCenter)
         lbl_desc.setWordWrap(True)

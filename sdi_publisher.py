@@ -3,8 +3,8 @@
 Main class of the SDI Publisher plugin.
 
 Registers the action in the QGIS toolbar/menu and opens the main window
-(with its sidebar: Connection, Postgres, GeoServer, GeoNode, Sync,
-Inventory, About).
+(with its sidebar: Connection, Postgres, GeoServer, Rasters, GeoNetwork,
+Sync, Inventory, About).
 """
 
 import os
@@ -16,7 +16,7 @@ from .gui.main_dialog import MainDialog
 
 
 class SDIPublisherPlugin:
-    """QGIS plugin to publish project layers to a PostGIS/GeoServer/GeoNode SDI."""
+    """QGIS plugin to publish project layers to a PostGIS/GeoServer/GeoNetwork SDI."""
 
     def __init__(self, iface):
         self.iface = iface

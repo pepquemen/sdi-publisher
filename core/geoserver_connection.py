@@ -22,6 +22,31 @@ SETTINGS_GROUP = "SDIPublisher/connections/geoserver"
 AUTH_PREFIX = "SDIPublisher/geoserver"
 
 
+def _local(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def _caps_names(content, parent_tag, name_tag):
+    """Names of the <parent><name> children of a capabilities document."""
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring(content)
+    except ET.ParseError:
+        return None
+    if _local(root.tag) in ("ServiceExceptionReport", "ExceptionReport"):
+        return None
+    names = set()
+    for el in root.iter():
+        if _local(el.tag) != parent_tag:
+            continue
+        for child in el:
+            if _local(child.tag) == name_tag and child.text and child.text.strip():
+                names.add(child.text.strip().replace("__", ":", 1)
+                          if ":" not in child.text else child.text.strip())
+                break
+    return names
+
+
 def _seg(value):
     """URL-encode a single path segment (no slashes allowed through)."""
     return quote(str(value), safe="")
@@ -155,17 +180,16 @@ class GeoServerConnection:
         GetCapabilities, or None if the document couldn't be fetched.
 
         With anonymous=True the request is made WITHOUT credentials — this
-        mirrors what GeoNode's remote-WMS registration sees. A layer that
-        appears when authenticated but not anonymously is not public, which
-        is a common reason GeoNode reports "No content named …".
+        mirrors what an anonymous client (or a catalogue harvester) sees. A
+        layer that appears when authenticated but not anonymously is not
+        public.
         """
         url = f"{self.url}/wms"
         params = {"service": "WMS", "version": "1.3.0", "request": "GetCapabilities"}
         try:
             if anonymous:
-                r = self._session().get(
-                    url, params=params, verify=self.verify_tls, timeout=20
-                )
+                # plain requests.get: no session cookies, so truly anonymous
+                r = requests.get(url, params=params, verify=self.verify_tls, timeout=20)
             else:
                 r = self._request("GET", "/wms", params=params, timeout=20)
         except requests.exceptions.RequestException:
@@ -267,7 +291,7 @@ class GeoServerConnection:
         parts.append("<enabled>true</enabled>")
 
         if titles:
-            # Plain <title> (what GeoNode and most clients read) = the FIRST
+            # Plain <title> (what most clients read) = the FIRST
             # language configured by the user; dicts keep the config order.
             default = next(iter(titles.values()))
             parts.append(f"<title>{escape(default)}</title>")
@@ -419,7 +443,7 @@ class GeoServerConnection:
         if r.status_code == 413:
             return False, (
                 "the server rejected the file because it is too large (HTTP 413). "
-                "Raise client_max_body_size in GeoNode's nginx, or copy big "
+                "Raise client_max_body_size in the server's nginx, or copy big "
                 "rasters to the server with rsync.")
         return False, self._http_error(r)
 
@@ -447,6 +471,121 @@ class GeoServerConnection:
         if r.status_code in (200, 201):
             return True, ""
         return False, self._http_error(r)
+
+    # ---------------------------------------------- layer resources
+    def get_layer_resource(self, workspace, layer_name):
+        """
+        Return (kind, detail, href) of a published layer: kind is
+        "vector" or "raster", detail the featureType/coverage dict and href
+        its REST URL (without .json). (None, None, None) if not found.
+        """
+        r = self._request("GET", f"/rest/layers/{_seg(workspace)}:{_seg(layer_name)}.json")
+        if r.status_code != 200:
+            return None, None, None
+        res = ((r.json() or {}).get("layer") or {}).get("resource") or {}
+        href = res.get("href") or ""
+        kind = "raster" if res.get("@class") == "coverage" else "vector"
+        if not href:
+            return kind, None, None
+        r2 = self._session().get(href, auth=self.auth, verify=self.verify_tls,
+                                 timeout=self.DEFAULT_TIMEOUT)
+        if r2.status_code != 200:
+            return kind, None, None
+        data = r2.json() or {}
+        detail = data.get("featureType") or data.get("coverage")
+        return kind, detail, href[:-5] if href.endswith(".json") else href
+
+    def get_layer_publishing(self, workspace, layer_name):
+        """
+        Styles and flags of a published layer, from /rest/layers:
+        {default_style, styles: [alternative names], enabled, advertised}.
+        """
+        data = self._get_json(f"/rest/layers/{_seg(workspace)}:{_seg(layer_name)}.json")
+        lyr = data.get("layer") or {}
+        default = (lyr.get("defaultStyle") or {}).get("name") or ""
+        styles = (lyr.get("styles") or {}).get("style") or []
+        if isinstance(styles, dict):
+            styles = [styles]
+        return {
+            "default_style": default,
+            "styles": [st.get("name") for st in styles
+                       if isinstance(st, dict) and st.get("name")],
+            "enabled": lyr.get("enabled", True) not in (False, "false"),
+            "advertised": lyr.get("advertised", True) not in (False, "false"),
+        }
+
+    # OGC services: path, GetCapabilities params, (parent element, name element)
+    OGC_SERVICES = {
+        "WMS": ("/wms", {"service": "WMS", "version": "1.3.0"}, ("Layer", "Name")),
+        "WFS": ("/wfs", {"service": "WFS", "version": "2.0.0"}, ("FeatureType", "Name")),
+        "WCS": ("/wcs", {"service": "WCS", "version": "1.0.0"},
+                ("CoverageOfferingBrief", "name")),
+        "WMTS": ("/gwc/service/wmts", {"service": "WMTS", "version": "1.0.0"},
+                 ("Layer", "Identifier")),
+    }
+
+    def service_layer_names(self, service, anonymous=False):
+        """
+        'workspace:layer' names a service advertises in its GetCapabilities,
+        or None if the document couldn't be read.
+
+        anonymous=True asks without credentials and without the session's
+        cookies — exactly what a public client sees. A service closed to
+        anonymous users (401/403) advertises nothing: an empty set.
+        """
+        path, params, (parent_tag, name_tag) = self.OGC_SERVICES[service]
+        params = dict(params, request="GetCapabilities")
+        try:
+            if anonymous:
+                r = requests.get(f"{self.url}{path}", params=params,
+                                 verify=self.verify_tls, timeout=60)
+            else:
+                r = self._request("GET", path, params=params, timeout=60)
+        except requests.exceptions.RequestException:
+            return None
+        if anonymous and r.status_code in (401, 403):
+            return set()
+        if r.status_code != 200 or b"<" not in r.content[:200]:
+            return None
+        return _caps_names(r.content, parent_tag, name_tag)
+
+    @staticmethod
+    def intl_texts(detail, intl_key, plain_key):
+        """{lang2: text} from internationalTitle/Abstract (or the plain value under '')."""
+        detail = detail or {}
+        out = {}
+        intl = detail.get(intl_key)
+        if isinstance(intl, dict):
+            for k, v in intl.items():
+                if v and not str(k).startswith("@"):
+                    out[str(k)] = str(v)
+        if not out and detail.get(plain_key):
+            out[""] = str(detail.get(plain_key))
+        return out
+
+    def set_metadata_link(self, href, kind, url, link_type="ISO19115:2003"):
+        """
+        Point the layer's metadata link to the GeoNetwork record (shown in the
+        WMS/WFS capabilities — an INSPIRE view service requirement). Replaces
+        the layer's existing metadata links.
+        """
+        root = "coverage" if kind == "raster" else "featureType"
+        xml = (f"<{root}><metadataLinks><metadataLink><type>text/xml</type>"
+               f"<metadataType>{escape(link_type)}</metadataType>"
+               f"<content>{escape(url)}</content></metadataLink></metadataLinks></{root}>")
+        r = self._session().put(href, data=xml.encode("utf-8"), auth=self.auth,
+                                verify=self.verify_tls, timeout=self.DEFAULT_TIMEOUT,
+                                headers={"Content-Type": "application/xml"})
+        if r.status_code in (200, 201):
+            return True, ""
+        return False, self._http_error(r)
+
+    @staticmethod
+    def metadata_links(detail):
+        links = ((detail or {}).get("metadataLinks") or {}).get("metadataLink") or []
+        if isinstance(links, dict):
+            links = [links]
+        return [l.get("content") for l in links if isinstance(l, dict) and l.get("content")]
 
     # ------------------------------------------------ synchronization
     def recalculate_bbox(self, workspace, datastore, layer_name):

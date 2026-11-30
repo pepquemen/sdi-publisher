@@ -3,7 +3,7 @@
 SDI Publisher — QGIS plugin.
 
 Uploads the layers of a QGIS project to a PostgreSQL/PostGIS database, and
-publishes them to GeoServer and GeoNode to build a spatial data
+publishes them to GeoServer and GeoNetwork to build a spatial data
 infrastructure (SDI).
 """
 

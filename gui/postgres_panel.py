@@ -186,6 +186,10 @@ class PostgresPanel(QWidget):
         self.refresh_btn.clicked.connect(self.reload_layers)
         self.config_btn.clicked.connect(self._open_config)
         self.layers_list.currentItemChanged.connect(self._on_layer_selected)
+        # Clicking a row or its checkbox makes it the layer being named, so the
+        # name field always refers to the layer you just touched.
+        self.layers_list.itemClicked.connect(self.layers_list.setCurrentItem)
+        self.layers_list.itemChanged.connect(self._on_item_check_changed)
         self.name_edit.textChanged.connect(self._on_name_changed)
         self.comment_edit.textChanged.connect(self._on_comment_changed)
         self.upload_btn.clicked.connect(self._on_upload)
@@ -222,13 +226,29 @@ class PostgresPanel(QWidget):
         for layer in project.mapLayers().values():
             if layer.type() != QgsMapLayer.VectorLayer:
                 continue
-            item = QListWidgetItem(layer.name())
+            self._table_names[layer.id()] = self._sanitize(layer.name())
+            self._table_comments[layer.id()] = ""
+            item = QListWidgetItem()
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Unchecked)
             item.setData(Qt.UserRole, layer.id())
+            item.setData(Qt.UserRole + 1, layer.name())
+            self._set_item_label(item)
+            self.layers_list.blockSignals(True)
             self.layers_list.addItem(item)
-            self._table_names[layer.id()] = self._sanitize(layer.name())
-            self._table_comments[layer.id()] = ""
+            self.layers_list.blockSignals(False)
+        self.name_hint.setText("Select a layer from the list to name it.")
+
+    def _set_item_label(self, item):
+        """Layer name as the label; the target table only in the tooltip."""
+        layer_name = item.data(Qt.UserRole + 1) or ""
+        table = self._table_names.get(item.data(Qt.UserRole), "")
+        item.setText(layer_name)
+        item.setToolTip(f"Layer: {layer_name}\nTable: {table or '(no name)'}")
+
+    def _on_item_check_changed(self, item):
+        if item.checkState() == Qt.Checked and self.layers_list.currentItem() is not item:
+            self.layers_list.setCurrentItem(item)
 
     def _sanitize(self, name):
         out = name.strip().lower().replace(" ", "_")
@@ -244,6 +264,7 @@ class PostgresPanel(QWidget):
             return
         layer_id = current.data(Qt.UserRole)
         self._current_layer_id = layer_id
+        self.name_hint.setText(f"Table name for «{current.data(Qt.UserRole + 1)}»:")
         self.name_edit.setEnabled(True)
         self.name_edit.blockSignals(True)
         self.name_edit.setText(self._table_names.get(layer_id, ""))
@@ -257,6 +278,11 @@ class PostgresPanel(QWidget):
     def _on_name_changed(self, text):
         if self._current_layer_id:
             self._table_names[self._current_layer_id] = text.strip()
+            item = self.layers_list.currentItem()
+            if item is not None and item.data(Qt.UserRole) == self._current_layer_id:
+                self.layers_list.blockSignals(True)
+                self._set_item_label(item)
+                self.layers_list.blockSignals(False)
 
     def _on_comment_changed(self):
         if self._current_layer_id:
@@ -302,6 +328,17 @@ class PostgresPanel(QWidget):
                 "Some checked layers have no table name. "
                 "Select them in the list and give them one."
             )
+            return
+
+        project = QgsProject.instance()
+        lines = []
+        for lid, name, _ in selected:
+            layer = project.mapLayer(lid)
+            lines.append(f"  · {layer.name() if layer else lid}  →  {schema}.{name}")
+        answer = QMessageBox.question(
+            self, "Upload to Postgres",
+            "These layers will be uploaded as:\n\n" + "\n".join(lines) + "\n\nContinue?")
+        if answer != QMessageBox.Yes:
             return
 
         progress = QProgressDialog("Uploading layers…", "Cancel", 0, 100, self)

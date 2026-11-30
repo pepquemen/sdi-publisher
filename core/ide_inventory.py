@@ -1,53 +1,72 @@
 """
-SDI inventory: what is in PostGIS, what is published in GeoServer, what is
-registered in GeoNode, and how the three line up.
+SDI inventory: what is in PostGIS, what GeoServer publishes, what GeoNetwork
+describes, and how the three line up.
 
 Pure logic, no Qt widgets, so it can run inside a QgsTask (background
 thread). The Inventory page (gui/inventory_panel.py) only renders the result.
 
-    build_ide_inventory(pg_conn, gs_conn, gn_conn, progress, canceled) -> dict
+    build_ide_inventory(pg_conn, gs_conn, gn_conn, langs2, namespace,
+                        progress, canceled, raster_cfg) -> dict
 
-Any of the three connections may be None; the parts that need it are then
-skipped and the matching status reads "Not checked".
+Any connection may be None; the parts that need it are then skipped and the
+matching values read "not checked" (None).
 
 Matching rules
 --------------
+* The common key is the **table code**. Codes are unique in the database,
+  the GeoServer layer must be named like the table it reads, and the
+  GeoNetwork record carries ``<namespace><code>`` as resource identifier.
 * A GeoServer featuretype points at a Postgres table through its datastore's
-  ``schema`` connection parameter plus the featuretype ``nativeName`` (the
-  published layer name may differ — that case is flagged as *renamed*).
+  ``schema`` parameter plus the featuretype ``nativeName``. If the published
+  layer name differs it is flagged *name ≠ code*.
 * Only PostGIS datastores pointing at the same database name as the Postgres
-  connection are matched. Other stores (shapefiles, other databases) are
-  reported as "External source" instead of being called orphans.
-* GeoNode is matched by ``alternate`` == ``workspace:layer``.
+  connection are matched. Other stores are "External source".
+* Rasters (coverages) are keyed by their layer name.
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
+from . import metadata_builder as mb
+
 # ── Statuses ────────────────────────────────────────────────────────────
-# Postgres view (one row per spatial table)
-PG_PUBLISHED = "Published"
-PG_NOT_IN_GEONODE = "Not in GeoNode"
-PG_NOT_IN_GEOSERVER = "Not in GeoServer"
-PG_UNCHECKED = "GeoServer not checked"
+# Shared issue labels (the chain view lists every issue, the status is the
+# worst one).
+ST_OK = "OK"
+ST_TABLE_DELETED = "Table deleted"
+ST_ORPHAN_RECORD = "Orphan record"
+ST_NOT_IN_GS = "Not in GeoServer"
+ST_NAME = "Name ≠ code"
+ST_NO_MD = "No metadata"
+ST_INVALID = "Invalid metadata"
+ST_UNTRANSLATED = "Untranslated"
+ST_NOT_VALIDATED = "Not validated"
+ST_DISABLED = "Disabled"
+ST_SQL_VIEW = "SQL view"
+ST_EXTERNAL = "External source"
+ST_DUPLICATE = "Duplicate record"
+ST_NO_CODE = "No code"
+ST_UNCHECKED = "Not checked"
+ST_GENERIC_STYLE = "Generic style"
 
-PG_STATUSES = [PG_NOT_IN_GEOSERVER, PG_NOT_IN_GEONODE, PG_PUBLISHED, PG_UNCHECKED]
+# GeoServer's built-in styles: a layer still using one has no style of its own.
+GENERIC_STYLES = {"generic", "point", "line", "polygon", "raster", "default_point",
+                  "default_line", "default_polygon", "default_raster"}
+SERVICES = ["WMS", "WFS", "WCS", "WMTS"]
 
-# GeoServer view (one row per published vector layer)
-GS_OK = "OK"
-GS_NOT_IN_GEONODE = "Not in GeoNode"
-GS_ORPHAN = "Orphan"
-GS_ONLY_IN_GEONODE = "Only in GeoNode"
-GS_SQL_VIEW = "SQL view"
-GS_EXTERNAL = "External source"
-GS_DISABLED = "Disabled"
-
-GS_STATUSES = [GS_ORPHAN, GS_ONLY_IN_GEONODE, GS_NOT_IN_GEONODE, GS_DISABLED,
-               GS_SQL_VIEW, GS_EXTERNAL, GS_OK]
+# Order = severity (first match is the row's status).
+CHAIN_STATUSES = [ST_TABLE_DELETED, ST_ORPHAN_RECORD, ST_NOT_IN_GS, ST_NAME, ST_NO_MD,
+                  ST_INVALID, ST_UNTRANSLATED, ST_GENERIC_STYLE, ST_DISABLED, ST_EXTERNAL,
+                  ST_SQL_VIEW, ST_OK]
+PG_STATUSES = [ST_NOT_IN_GS, ST_NAME, ST_NO_MD, ST_OK, ST_UNCHECKED]
+GS_STATUSES = [ST_TABLE_DELETED, ST_NAME, ST_NO_MD, ST_INVALID, ST_UNTRANSLATED,
+               ST_GENERIC_STYLE, ST_DISABLED, ST_SQL_VIEW, ST_EXTERNAL, ST_OK]
+GN_STATUSES = [ST_ORPHAN_RECORD, ST_DUPLICATE, ST_NO_CODE, ST_INVALID, ST_UNTRANSLATED,
+               ST_NOT_VALIDATED, ST_OK]
 
 _KIND = {"r": "table", "p": "table", "v": "view", "m": "mat. view", "f": "foreign"}
 
-# Parallel REST calls for featuretype details (N+1 problem).
+# Parallel REST calls for featuretype/coverage details (N+1 problem).
 _MAX_WORKERS = 6
 
 
@@ -77,6 +96,13 @@ def _clean(value):
         pass
     text = str(value)
     return value if text.strip() and text != "NULL" else None
+
+
+def _worst(issues, order):
+    for s in order:
+        if s in issues:
+            return s
+    return ST_OK
 
 
 # ── Postgres ────────────────────────────────────────────────────────────
@@ -120,7 +146,9 @@ def read_postgres(pg_conn):
             "approx_rows": approx if (approx >= 0 and kind in ("table", "mat. view")) else None,
             "kind": kind,
             "publications": [],
-            "status": PG_UNCHECKED,
+            "record": None,
+            "issues": [],
+            "status": ST_UNCHECKED,
             "renamed": False,
         })
     return out
@@ -135,166 +163,373 @@ def _is_sql_view(detail):
                for e in entries)
 
 
-def read_geoserver(gs_conn, pg_dbname=None, progress=None, canceled=None):
+def _texts(gs_conn, detail, intl_key, plain_key):
+    return gs_conn.intl_texts(detail, intl_key, plain_key)
+
+
+def lang_coverage(texts, langs2):
+    """{lang2: bool} — is there text in each language? Untranslated plain
+    text ('' key) counts for the main language only."""
+    out = {}
+    for i, l in enumerate(langs2):
+        out[l] = bool(texts.get(l)) or (i == 0 and bool(texts.get("")))
+    return out
+
+
+def read_geoserver(gs_conn, pg_dbname=None, langs2=None, progress=None, canceled=None):
     """
-    Return (workspaces, layers, all_layer_names) where:
-      - workspaces: sorted list of workspace names (also empty ones)
-      - layers: one dict per vector featuretype
-      - all_layer_names: {(ws, name)} of every published layer, rasters
-        included (used to avoid false "Only in GeoNode" for coverages)
+    Return (workspaces, layers): sorted workspace names (also empty ones) and
+    one dict per published featuretype or coverage.
     """
     progress = progress or (lambda p: None)
     canceled = canceled or (lambda: False)
+    langs2 = langs2 or ["ca", "es", "en"]
 
     workspaces = sorted(gs_conn.list_workspaces())
-    stores, all_layer_names = [], set()
+    vstores, cstores = [], []
     for i, ws in enumerate(workspaces):
         if canceled():
             raise InventoryCanceled()
+        for ds in gs_conn.list_datastores(ws):
+            vstores.append((ws, ds, gs_conn.get_datastore_info(ws, ds)))
         try:
-            for name in gs_conn.list_layers(ws):
-                all_layer_names.add((ws, name.split(":", 1)[-1]))
+            for cs in gs_conn.list_coveragestores(ws):
+                cstores.append((ws, cs))
         except Exception:
             pass
-        for ds in gs_conn.list_datastores(ws):
-            info = gs_conn.get_datastore_info(ws, ds)
-            stores.append((ws, ds, info))
         progress(5 + 20 * (i + 1) / max(1, len(workspaces)))
 
     jobs = []
-    for ws, ds, info in stores:
+    for ws, ds, info in vstores:
         if canceled():
             raise InventoryCanceled()
         for name in gs_conn.list_featuretypes(ws, ds):
-            jobs.append((ws, ds, info, name))
+            jobs.append(("vector", ws, ds, info, name))
+    for ws, cs in cstores:
+        if canceled():
+            raise InventoryCanceled()
+        try:
+            for name in gs_conn.list_coverages(ws, cs):
+                jobs.append(("raster", ws, cs, {"type": "Coverage"}, name))
+        except Exception:
+            pass
     progress(30)
+
+    def fetch(kind, ws, store, name):
+        if kind == "raster":
+            detail = gs_conn.get_coverage_detail(ws, store, name)
+        else:
+            detail = gs_conn.get_featuretype_detail(ws, store, name)
+        try:
+            pub = gs_conn.get_layer_publishing(ws, name)
+        except Exception:
+            pub = None
+        return detail, pub
+
+    # What each OGC service advertises, logged in and anonymously (8 requests
+    # in the background while the layer details are read).
+    def caps(service, anonymous):
+        try:
+            return gs_conn.service_layer_names(service, anonymous)
+        except Exception:
+            return None
 
     layers = []
     pool = ThreadPoolExecutor(max_workers=_MAX_WORKERS)
     try:
-        futures = {pool.submit(gs_conn.get_featuretype_detail, ws, ds, name): (ws, ds, info, name)
-                   for ws, ds, info, name in jobs}
+        caps_futures = {(svc, anon): pool.submit(caps, svc, anon)
+                        for svc in SERVICES for anon in (False, True)}
+        futures = {pool.submit(fetch, kind, ws, st, name): (kind, ws, st, info, name)
+                   for kind, ws, st, info, name in jobs}
         for n, fut in enumerate(as_completed(futures), 1):
             if canceled():
                 raise InventoryCanceled()
-            ws, ds, info, name = futures[fut]
+            kind, ws, store, info, name = futures[fut]
             try:
-                detail = fut.result() or {}
-                error = None if detail else "featuretype detail not found"
+                detail, pub = fut.result()
+                detail = detail or {}
+                error = None if detail else "layer detail not found"
             except Exception as e:
-                detail, error = {}, str(e)
+                detail, pub, error = {}, None, str(e)
             db = info.get("database")
             same_db = (not db or not pg_dbname or str(db).lower() == str(pg_dbname).lower())
-            is_postgis = "postgis" in str(info.get("type") or "").lower()
+            is_postgis = kind == "vector" and "postgis" in str(info.get("type") or "").lower()
             title = _clean(detail.get("title"))
+            titles = _texts(gs_conn, detail, "internationalTitle", "title")
+            abstracts = _texts(gs_conn, detail, "internationalAbstract", "abstract")
+            native = detail.get("nativeName") or detail.get("nativeCoverageName") or name
             layers.append({
+                "kind": kind,
                 "workspace": ws,
-                "datastore": ds,
+                "datastore": store,
                 "layer": name,
-                "native_name": detail.get("nativeName") or name,
+                "native_name": native if kind == "vector" else name,
                 "title": str(title) if title else None,
                 "display_name": str(title) if title else name,
+                "titles": titles,
+                "abstracts": abstracts,
+                "title_langs": lang_coverage(titles, langs2),
+                "abstract_langs": lang_coverage(abstracts, langs2),
+                "metadata_links": gs_conn.metadata_links(detail),
                 "store_type": info.get("type") or "",
                 "schema": info.get("schema") or ("public" if is_postgis else None),
                 "database": db,
                 "is_postgis": is_postgis,
                 "same_db": same_db,
                 "sql_view": _is_sql_view(detail),
-                "enabled": detail.get("enabled", True) not in (False, "false"),
+                "enabled": detail.get("enabled", True) not in (False, "false")
+                           and (pub or {}).get("enabled", True),
+                "advertised": (pub or {}).get("advertised", True),
+                "default_style": (pub or {}).get("default_style") if pub else None,
+                "styles": (pub or {}).get("styles") or [],
+                "services": {},
                 "error": error,
-                "in_geonode": None,
                 "table_exists": None,
                 "pg_comment": None,
                 "renamed": False,
-                "status": GS_OK,
+                "record": None,
+                "issues": [],
+                "status": ST_OK,
             })
-            all_layer_names.add((ws, name))
-            progress(30 + 60 * n / max(1, len(jobs)))
+            progress(30 + 55 * n / max(1, len(jobs)))
+        caps_sets = {key: f.result() for key, f in caps_futures.items()}
     finally:
         try:
             pool.shutdown(wait=False, cancel_futures=True)
         except TypeError:   # Python < 3.9
             pool.shutdown(wait=False)
 
+    # services: "public" (anonymous capabilities list it), "private" (only
+    # logged in), "" (not offered); a service whose capabilities could not be
+    # read is left out.
+    services_read = [svc for svc in SERVICES if caps_sets.get((svc, False)) is not None]
+    for g in layers:
+        full = f"{g['workspace']}:{g['layer']}"
+        for svc in services_read:
+            if full in (caps_sets.get((svc, True)) or set()):
+                g["services"][svc] = "public"
+            elif full in caps_sets[(svc, False)]:
+                g["services"][svc] = "private"
+            else:
+                g["services"][svc] = ""
+
     layers.sort(key=lambda x: (x["workspace"], x["layer"]))
-    return workspaces, layers, all_layer_names
+    return workspaces, layers, services_read
+
+
+def layer_code(g):
+    """Table code a GeoServer layer stands for."""
+    if g["kind"] == "vector" and g["is_postgis"] and g["same_db"] and not g["sql_view"]:
+        return g["native_name"]
+    return g["layer"]
+
+
+# ── GeoNetwork ──────────────────────────────────────────────────────────
+def read_geonetwork(gn_conn, namespace, langs3):
+    """One dict per metadata record (templates excluded)."""
+    out = []
+    for src in gn_conn.search_records():
+        main = src.get("mainLanguage") or (langs3[0] if langs3 else "")
+        rec_langs = mb.record_languages(src)
+        t_obj = src.get("resourceTitleObject") or {}
+        a_obj = src.get("resourceAbstractObject") or {}
+        title_langs = {l: mb.ml_has(t_obj, l, main) for l in langs3}
+        abstract_langs = {l: mb.ml_has(a_obj, l, main) for l in langs3}
+        out.append({
+            "uuid": src.get("uuid") or "",
+            "code": mb.record_code(src, namespace),
+            "title": t_obj.get("default") or t_obj.get(f"lang{main}") or "",
+            "standard": mb.record_standard(src),
+            "languages": rec_langs,
+            "title_langs": {mb.lang2(l): v for l, v in title_langs.items()},
+            "abstract_langs": {mb.lang2(l): v for l, v in abstract_langs.items()},
+            "valid": mb.record_valid(src),
+            "change_date": str(src.get("changeDate") or "")[:19].replace("T", " "),
+            "public": src.get("isPublishedToAll") in (True, "true"),
+            "harvested": src.get("isHarvested") in (True, "true"),
+            "index_error": src.get("indexingErrorMsg") or "",
+            "layer": None,
+            "table_exists": None,
+            "issues": [],
+            "status": ST_OK,
+        })
+    out.sort(key=lambda r: (r["code"] or "~", r["uuid"]))
+    return out
 
 
 # ── Cross-check ─────────────────────────────────────────────────────────
-def cross_check(pg_rows, gs_layers, gn_alternates, gs_workspaces=None, gs_all_names=None):
-    """
-    Fill statuses in place and return the list of GeoNode-only rows.
-    pg_rows / gs_layers / gn_alternates may each be None (not read).
-    """
-    pg_index = {(r["schema"], r["table"]): r for r in pg_rows} if pg_rows is not None else None
+def _translation_gaps(g):
+    """Languages where the GeoServer title or abstract is missing."""
+    return sorted({l for l, ok in g["title_langs"].items() if not ok}
+                  | {l for l, ok in g["abstract_langs"].items() if not ok},
+                  key=list(g["title_langs"]).index)
 
+
+def cross_check(pg_rows, gs_layers, gn_records):
+    """Fill statuses/issues in place and return the chain rows (one per code)."""
+    pg_index = {(r["schema"], r["table"]): r for r in pg_rows} if pg_rows is not None else None
+    rec_by_code = {}
+    if gn_records is not None:
+        for rec in gn_records:
+            if rec["code"]:
+                rec_by_code.setdefault(rec["code"], []).append(rec)
+        for code, recs in rec_by_code.items():
+            if len(recs) > 1:
+                for rec in recs:
+                    rec["issues"].append(ST_DUPLICATE)
+
+    def record_for(code):
+        if gn_records is None:
+            return None
+        recs = rec_by_code.get(code) or []
+        return recs[0] if recs else False
+
+    def record_issues(rec):
+        if rec is None:
+            return []
+        if rec is False:
+            return [ST_NO_MD]
+        out = []
+        if rec["valid"] == "invalid":
+            out.append(ST_INVALID)
+        return out
+
+    # GeoServer
+    gs_codes = set()
     for g in gs_layers or []:
-        alt = f"{g['workspace']}:{g['layer']}"
-        g["in_geonode"] = None if gn_alternates is None else (alt in gn_alternates)
-        g["renamed"] = g["layer"] != g["native_name"]
-        linked = g["is_postgis"] and g["same_db"] and not g["sql_view"]
+        code = layer_code(g)
+        g["code"] = code
+        gs_codes.add(code)
+        linked = g["kind"] == "vector" and g["is_postgis"] and g["same_db"] and not g["sql_view"]
+        g["renamed"] = g["kind"] == "vector" and g["layer"] != g["native_name"]
         pg = None
         if linked and pg_index is not None:
             pg = pg_index.get((g["schema"], g["native_name"]))
             g["table_exists"] = pg is not None
         if pg is not None:
             g["pg_comment"] = pg["comment"]
-            pg["publications"].append({
-                "workspace": g["workspace"],
-                "datastore": g["datastore"],
-                "layer": g["layer"],
-                "in_geonode": g["in_geonode"],
-            })
-
+            pg["publications"].append({"workspace": g["workspace"], "layer": g["layer"]})
+        rec = record_for(code)
+        g["record"] = rec
+        if rec:
+            rec["layer"] = f"{g['workspace']}:{g['layer']}"
+            if linked and pg_index is not None:
+                rec["table_exists"] = pg is not None
+        issues = []
         if not g["enabled"]:
-            g["status"] = GS_DISABLED
-        elif g["table_exists"] is False:
-            g["status"] = GS_ORPHAN
-        elif g["sql_view"]:
-            g["status"] = GS_SQL_VIEW
-        elif not linked:
-            g["status"] = GS_EXTERNAL
-        elif g["in_geonode"] is False:
-            g["status"] = GS_NOT_IN_GEONODE
-        else:
-            g["status"] = GS_OK
+            issues.append(ST_DISABLED)
+        if g["table_exists"] is False:
+            issues.append(ST_TABLE_DELETED)
+        if g["sql_view"]:
+            issues.append(ST_SQL_VIEW)
+        elif g["kind"] == "vector" and not linked:
+            issues.append(ST_EXTERNAL)
+        if g["renamed"]:
+            issues.append(ST_NAME)
+        style = (g.get("default_style") or "").split(":")[-1].lower()
+        if g.get("default_style") is not None and (not style or style in GENERIC_STYLES):
+            issues.append(ST_GENERIC_STYLE)
+        issues += record_issues(rec)
+        g["translation_gaps"] = _translation_gaps(g)
+        if g["translation_gaps"]:
+            issues.append(ST_UNTRANSLATED)
+        g["issues"] = issues
+        g["status"] = _worst(issues, GS_STATUSES)
 
+    # Postgres
     for r in pg_rows or []:
         pubs = r["publications"]
         r["renamed"] = any(p["layer"] != r["table"] for p in pubs)
+        r["record"] = record_for(r["table"])
+        issues = []
         if gs_layers is None:
-            r["status"] = PG_UNCHECKED
-        elif not pubs:
-            r["status"] = PG_NOT_IN_GEOSERVER
-        elif gn_alternates is not None and not any(p["in_geonode"] for p in pubs):
-            r["status"] = PG_NOT_IN_GEONODE
+            r["status"] = ST_UNCHECKED
+            continue
+        if not pubs:
+            issues.append(ST_NOT_IN_GS)
+        if r["renamed"]:
+            issues.append(ST_NAME)
+        if pubs:
+            issues += [i for i in record_issues(r["record"]) if i == ST_NO_MD]
+        r["issues"] = issues
+        r["status"] = _worst(issues, PG_STATUSES)
+
+    # GeoNetwork
+    pg_codes = {r["table"] for r in pg_rows or []}
+    for rec in gn_records or []:
+        issues = list(rec["issues"])
+        if not rec["code"]:
+            issues.append(ST_NO_CODE)
+        elif gs_layers is not None and rec["code"] not in gs_codes:
+            issues.append(ST_ORPHAN_RECORD)
+            if pg_rows is not None:
+                rec["table_exists"] = rec["code"] in pg_codes
+        if rec["valid"] == "invalid":
+            issues.append(ST_INVALID)
+        elif not rec["valid"]:
+            issues.append(ST_NOT_VALIDATED)
+        if not all(rec["title_langs"].values()):
+            issues.append(ST_UNTRANSLATED)
+        rec["issues"] = issues
+        rec["status"] = _worst(issues, GN_STATUSES)
+
+    return build_chain(pg_rows, gs_layers, gn_records, rec_by_code)
+
+
+def build_chain(pg_rows, gs_layers, gn_records, rec_by_code):
+    """One row per table code: PostGIS → GeoServer → GeoNetwork."""
+    chain = {}
+
+    def row(code):
+        if code not in chain:
+            chain[code] = {"code": code, "name": "", "kind": "", "schema": None,
+                           "pg": None, "gs": None, "record": None,
+                           "issues": [], "status": ST_OK}
+        return chain[code]
+
+    for r in pg_rows or []:
+        c = row(r["table"])
+        c.update(pg=r, schema=r["schema"], kind="vector", name=r["display_name"])
+    for g in gs_layers or []:
+        c = row(g["code"])
+        if c["gs"] is None:
+            c["gs"] = g
+        c["kind"] = g["kind"]
+        if not c["name"] or c["name"] == c["code"]:
+            c["name"] = g["display_name"]
+    for code, recs in (rec_by_code or {}).items():
+        c = row(code)
+        c["record"] = recs[0]
+        if not c["name"]:
+            c["name"] = recs[0]["title"] or code
+
+    for c in chain.values():
+        issues = []
+        pg, g, rec = c["pg"], c["gs"], c["record"]
+        if g is not None:
+            issues += [i for i in g["issues"] if i != ST_NO_MD]
+        elif pg is not None and gs_layers is not None:
+            issues.append(ST_NOT_IN_GS)
+        if rec is not None:
+            if g is None and gs_layers is not None:
+                issues.append(ST_ORPHAN_RECORD)
+            if rec["valid"] == "invalid" and ST_INVALID not in issues:
+                issues.append(ST_INVALID)
+            if not all(rec["title_langs"].values()) and ST_UNTRANSLATED not in issues:
+                issues.append(ST_UNTRANSLATED)
+        elif gn_records is not None and g is not None:
+            issues.append(ST_NO_MD)
+        c["issues"] = issues
+        c["status"] = _worst(issues, CHAIN_STATUSES)
+        if g is not None:
+            c["group"] = g["workspace"]
+        elif pg is not None:
+            c["group"] = f"{pg['schema']}  (not published)"
         else:
-            r["status"] = PG_PUBLISHED
-
-    # GeoNode datasets pointing at a layer GeoServer no longer has. Only for
-    # workspaces of the connected GeoServer (GeoNode may also hold remote
-    # services from other servers).
-    geonode_only = []
-    if gn_alternates is not None and gs_workspaces is not None:
-        ws_set = set(gs_workspaces)
-        known = set(gs_all_names or set())
-        known |= {(g["workspace"], g["layer"]) for g in gs_layers or []}
-        for alt in sorted(gn_alternates):
-            ws, _, name = alt.partition(":")
-            if name and ws in ws_set and (ws, name) not in known:
-                geonode_only.append({
-                    "workspace": ws, "datastore": "", "layer": name,
-                    "native_name": "", "title": None, "display_name": name,
-                    "store_type": "", "schema": None, "database": None,
-                    "is_postgis": False, "same_db": False, "sql_view": False,
-                    "enabled": True, "error": None, "in_geonode": True,
-                    "table_exists": None, "pg_comment": None, "renamed": False,
-                    "status": GS_ONLY_IN_GEONODE,
-                })
-    return geonode_only
+            c["group"] = "(records without layer)"
+    return sorted(chain.values(), key=lambda c: (c["group"], c["code"]))
 
 
-# ── Entry point ─────────────────────────────────────────────────────────
 # ── Rasters: original repository ↔ PostGIS catalog ↔ GeoServer ──────────
 RS_OK = "OK"
 RS_NOT_PUBLISHED = "Not published"
@@ -433,10 +668,12 @@ def build_raster_inventory(repo, catalog, gs_covs):
     return sorted(rows.values(), key=lambda r: (r["workspace"], r["layer"]))
 
 
-def build_ide_inventory(pg_conn=None, gs_conn=None, gn_conn=None,
-                        progress=None, canceled=None, raster_cfg=None):
+def build_ide_inventory(pg_conn=None, gs_conn=None, gn_conn=None, langs2=None,
+                        namespace="", progress=None, canceled=None, raster_cfg=None):
     progress = progress or (lambda p: None)
     canceled = canceled or (lambda: False)
+    langs2 = list(langs2 or ["ca", "es", "en"])
+    langs3 = [mb.ISO639_2.get(l, l) for l in langs2]
     errors = []
 
     pg_rows = None
@@ -447,31 +684,29 @@ def build_ide_inventory(pg_conn=None, gs_conn=None, gn_conn=None,
             errors.append(f"Postgres: {e}")
     progress(5)
 
-    gs_workspaces = gs_layers = gs_all = None
+    gs_workspaces = gs_layers = None
+    services_read = []
     if gs_conn is not None:
         try:
-            gs_workspaces, gs_layers, gs_all = read_geoserver(
-                gs_conn, pg_conn.dbname if pg_conn else None, progress, canceled)
+            gs_workspaces, gs_layers, services_read = read_geoserver(
+                gs_conn, pg_conn.dbname if pg_conn else None, langs2, progress, canceled)
         except InventoryCanceled:
             raise
         except Exception as e:
             errors.append(f"GeoServer: {e}")
-    progress(90)
+    progress(85)
 
-    gn_alts = None
+    gn_records = None
     if gn_conn is not None:
         if canceled():
             raise InventoryCanceled()
         try:
-            gn_alts = set(gn_conn.list_alternates())
-            if not gn_alts and gs_layers:
-                errors.append(
-                    "GeoNode returned no datasets — check the account can "
-                    "read /api/v2/datasets/ (or GeoNode is really empty).")
+            gn_records = read_geonetwork(gn_conn, namespace, langs3)
         except Exception as e:
-            errors.append(f"GeoNode: {e}")
+            errors.append(f"GeoNetwork: {e}")
+    progress(90)
 
-    geonode_only = cross_check(pg_rows, gs_layers, gn_alts, gs_workspaces, gs_all)
+    chain = cross_check(pg_rows, gs_layers, gn_records)
 
     # Rasters
     rasters = None
@@ -489,13 +724,9 @@ def build_ide_inventory(pg_conn=None, gs_conn=None, gn_conn=None,
                 catalog = read_current(pg_conn, raster_cfg.catalog_schema)
             except Exception as e:
                 errors.append(f"Raster catalog: {e}")
-        if gs_conn is not None:
-            try:
-                gs_covs = read_geoserver_rasters(gs_conn, canceled)
-            except InventoryCanceled:
-                raise
-            except Exception as e:
-                errors.append(f"GeoServer rasters: {e}")
+        if gs_layers is not None:
+            gs_covs = {(g["workspace"], g["layer"]): g["datastore"]
+                       for g in gs_layers if g["kind"] == "raster"}
         if any(x is not None for x in (repo, catalog, gs_covs)):
             rasters = build_raster_inventory(repo, catalog, gs_covs)
         rasters_sources = {"repo": repo is not None, "catalog": catalog is not None,
@@ -507,9 +738,11 @@ def build_ide_inventory(pg_conn=None, gs_conn=None, gn_conn=None,
     return {
         "pg": pg_rows,
         "gs": gs_layers,
+        "gn": gn_records,
+        "chain": chain,
         "gs_workspaces": gs_workspaces,
-        "geonode_only": geonode_only,
-        "geonode_checked": gn_alts is not None,
+        "services": services_read,
+        "langs": langs2,
         "rasters": rasters,
         "rasters_sources": rasters_sources,
         "errors": errors,
