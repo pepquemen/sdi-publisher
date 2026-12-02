@@ -463,13 +463,45 @@ QFrame#statusPill[connected="false"] {{
 
 # ── Sidebar stylesheet (applied separately because of color overrides) ──
 SIDEBAR_STYLESHEET = f"""
-QListWidget#sidebar {{
+QFrame#sidebarFrame {{
     background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
                                       stop:0 {BRAND}, stop:1 {BRAND_DEEP});
     border: none;
+}}
+
+QFrame#sidebarBrand {{
+    background: transparent;
+    border: none;
+}}
+QLabel#sidebarName {{
+    color: {WHITE};
+    font-size: 13pt;
+    font-weight: 700;
+    background: transparent;
+}}
+QLabel#sidebarTagline {{
+    color: rgba(255, 255, 255, 0.62);
+    font-size: 6.5pt;
+    font-weight: 600;
+    letter-spacing: 1px;
+    background: transparent;
+}}
+QFrame#sidebarRule {{
+    background-color: rgba(255, 255, 255, 0.18);
+    border: none;
+}}
+QLabel#sidebarVersion {{
+    color: rgba(255, 255, 255, 0.45);
+    font-size: 8pt;
+    background: transparent;
+}}
+
+QListWidget#sidebar {{
+    background: transparent;
+    border: none;
     color: {WHITE};
     font-size: 10pt;
-    padding: 12px 0;
+    padding: 4px 0;
     outline: 0;
 }}
 

@@ -514,6 +514,113 @@ class GeoServerConnection:
             "advertised": lyr.get("advertised", True) not in (False, "false"),
         }
 
+    # ------------------------------------------------------------ styles
+    # workspace=None means GLOBAL styles (/rest/styles).
+    def _styles_base(self, workspace):
+        if workspace:
+            return f"/rest/workspaces/{_seg(workspace)}/styles"
+        return "/rest/styles"
+
+    def list_styles(self, workspace=None):
+        data = self._get_json(f"{self._styles_base(workspace)}.json")
+        styles = data.get("styles") or {}
+        if not isinstance(styles, dict):
+            return []
+        items = styles.get("style") or []
+        if isinstance(items, dict):
+            items = [items]
+        return sorted(st["name"] for st in items if isinstance(st, dict) and st.get("name"))
+
+    def style_exists(self, workspace, name):
+        r = self._request("GET", f"{self._styles_base(workspace)}/{_seg(name)}.json")
+        return r.status_code == 200
+
+    def upload_style(self, workspace, name, sld, content_type, overwrite=True):
+        """
+        Create (POST) or replace (PUT) a style from SLD text.
+        Returns (ok, action, error): action is "created", "updated" or
+        "skipped (exists)"; error is GeoServer's explanation when ok is False.
+        """
+        body = sld.encode("utf-8")
+        headers = {"Content-Type": content_type}
+        base = self._styles_base(workspace)
+        if self.style_exists(workspace, name):
+            if not overwrite:
+                return True, "skipped (exists)", ""
+            r = self._request("PUT", f"{base}/{_seg(name)}", headers=headers,
+                              params={"raw": "true"}, data=body, timeout=60)
+            action = "updated"
+        else:
+            r = self._request("POST", base, headers=headers,
+                              params={"name": name, "raw": "true"}, data=body, timeout=60)
+            action = "created"
+        if r.status_code in (200, 201):
+            return True, action, ""
+        return False, action, self._http_error(r)
+
+    def get_style_sld(self, workspace, name):
+        """The style's SLD text (raises with GeoServer's reason on failure)."""
+        r = self._request("GET", f"{self._styles_base(workspace)}/{_seg(name)}.sld",
+                          timeout=30)
+        if r.status_code != 200:
+            raise RuntimeError(self._http_error(r))
+        r.encoding = r.encoding or "utf-8"
+        return r.text
+
+    def assign_style(self, layer_ws, layer, style_ws, style, as_default=True):
+        """
+        Give layer_ws:layer the style (style_ws=None for a global style), as
+        default or added to its alternative styles. Returns (ok, message).
+        """
+        url = f"/rest/layers/{_seg(layer_ws)}:{_seg(layer)}"
+        name = escape(style)
+        sws = escape(style_ws) if style_ws else None
+        qualified = f"{sws}:{name}" if sws else name
+
+        def style_xml(tag):
+            ws_xml = f"<workspace>{sws}</workspace>" if sws else ""
+            return f"<{tag}><name>{qualified}</name>{ws_xml}</{tag}>"
+
+        if as_default:
+            xml = f"<layer>{style_xml('defaultStyle')}</layer>"
+        else:
+            r = self._request("GET", url + ".json")
+            if r.status_code != 200:
+                return False, self._http_error(r)
+            info = (r.json() or {}).get("layer") or {}
+            current = (info.get("styles") or {}).get("style") or []
+            if isinstance(current, dict):
+                current = [current]
+            if any(c.get("name") in (qualified, style) for c in current):
+                return True, "already an alternative style"
+            parts = []
+            for c in current:
+                w = c.get("workspace")
+                w_xml = f"<workspace>{escape(w)}</workspace>" if w else ""
+                parts.append(f"<style><name>{escape(c.get('name', ''))}</name>{w_xml}</style>")
+            parts.append(style_xml("style"))
+            xml = f"<layer><styles>{''.join(parts)}</styles></layer>"
+        r = self._request("PUT", url, headers={"Content-Type": "application/xml"},
+                          data=xml.encode("utf-8"))
+        if r.status_code in (200, 201):
+            return True, "set as default style" if as_default else "added as alternative style"
+        return False, self._http_error(r)
+
+    def legend_png(self, sld, layer_qualified):
+        """
+        Legend image (PNG bytes) of an SLD, drawn by GeoServer's
+        GetLegendGraphic with SLD_BODY. layer_qualified ('ws:layer') only gives
+        the rendering context. None if GeoServer can't draw it.
+        """
+        r = self._request("POST", "/wms", timeout=20, data={
+            "SERVICE": "WMS", "VERSION": "1.1.1", "REQUEST": "GetLegendGraphic",
+            "FORMAT": "image/png", "LAYER": layer_qualified, "SLD_BODY": sld,
+            "LEGEND_OPTIONS": "fontAntiAliasing:true;dpi:96;forceLabels:on",
+        })
+        if r.status_code == 200 and "image" in r.headers.get("Content-Type", ""):
+            return r.content
+        return None
+
     # OGC services: path, GetCapabilities params, (parent element, name element)
     OGC_SERVICES = {
         "WMS": ("/wms", {"service": "WMS", "version": "1.3.0"}, ("Layer", "Name")),

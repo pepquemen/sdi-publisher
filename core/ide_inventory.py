@@ -74,14 +74,16 @@ class InventoryCanceled(Exception):
     pass
 
 
-def first_line(text, limit=90):
-    """First non-empty line of a comment, shortened for display."""
+def first_line(text, limit=None):
+    """First non-empty line of a comment (shortened only if limit is given)."""
     if not text:
         return ""
     for line in str(text).splitlines():
         line = line.strip()
         if line:
-            return line if len(line) <= limit else line[:limit - 1].rstrip() + "…"
+            if limit and len(line) > limit:
+                return line[:limit - 1].rstrip() + "…"
+            return line
     return ""
 
 

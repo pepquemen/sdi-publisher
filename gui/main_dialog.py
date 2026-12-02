@@ -13,7 +13,8 @@ summary, schema selector, workspace/datastore selectors, ...).
   | Connection|  [ header for the active page ]            |
   | Postgres  +--------------------------------------------+
   | GeoServer |                                            |
-  | Rasters   |            (active page content)           |
+  | Styles    |            (active page content)           |
+  | Rasters   |                                            |
   | GeoNetwork|                                            |
   | Sync      |                                            |
   | Inventory |                                            |
@@ -23,7 +24,7 @@ summary, schema selector, workspace/datastore selectors, ...).
 import os
 
 from qgis.PyQt.QtCore import Qt, QSize
-from qgis.PyQt.QtGui import QColor, QIcon
+from qgis.PyQt.QtGui import QColor, QIcon, QPixmap
 from qgis.PyQt.QtWidgets import (
     QDialog, QWidget, QHBoxLayout, QVBoxLayout, QListWidget,
     QListWidgetItem, QStackedWidget, QLabel, QFrame
@@ -35,6 +36,7 @@ from .connection_panel import (
 from .postgres_panel import PostgresPanel
 from .geoserver_panel import GeoServerPanel
 from .geonetwork_panel import GeoNetworkPanel
+from .styles_panel import StylesPanel
 from .sync_panel import SyncPanel
 from .inventory_panel import InventoryPanel
 from .raster_panel import RasterPanel
@@ -66,22 +68,85 @@ class MainDialog(QDialog):
         self._wire_signals()
 
     # ------------------------------------------------------------------ UI
+    def _version(self):
+        try:
+            path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "metadata.txt")
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("version="):
+                        return line.split("=", 1)[1].strip()
+        except OSError:
+            pass
+        return ""
+
+    def _brand_block(self):
+        """Logo + name at the top of the sidebar (click: About page)."""
+        brand = QFrame()
+        brand.setObjectName("sidebarBrand")
+        brand.setCursor(Qt.PointingHandCursor)
+        brand.setToolTip("About SDI Publisher")
+        lay = QVBoxLayout(brand)
+        lay.setContentsMargins(18, 20, 12, 14)
+        lay.setSpacing(0)
+        logo = QLabel()
+        logo.setObjectName("sidebarLogo")
+        size = 38
+        pm = QPixmap(os.path.join(self.icons_dir, "icon.png"))
+        if not pm.isNull():
+            ratio = self.devicePixelRatioF()
+            pm = pm.scaled(int(size * ratio), int(size * ratio),
+                           Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            pm.setDevicePixelRatio(ratio)
+            logo.setPixmap(pm)
+        logo.setFixedSize(size, size)
+        lay.addWidget(logo)
+        lay.addSpacing(10)
+        name = QLabel("SDI Publisher")
+        name.setObjectName("sidebarName")
+        lay.addWidget(name)
+        lay.addSpacing(3)
+        tagline = QLabel("SPATIAL DATA\nINFRASTRUCTURE")
+        tagline.setObjectName("sidebarTagline")
+        lay.addWidget(tagline)
+        brand.mousePressEvent = lambda _e: self._show(self.about_panel)
+        return brand
+
     def _build_ui(self):
         main_widget = QWidget()
         main_layout = QHBoxLayout(main_widget)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
-        # ── Sidebar ──────────────────────────────────────
+        # ── Sidebar: brand block, navigation, version ────
+        side = QFrame()
+        side.setObjectName("sidebarFrame")
+        side.setFixedWidth(176)
+        side.setStyleSheet(SIDEBAR_STYLESHEET)
+        side_layout = QVBoxLayout(side)
+        side_layout.setContentsMargins(0, 0, 0, 0)
+        side_layout.setSpacing(0)
+        side_layout.addWidget(self._brand_block())
+        rule = QFrame()
+        rule.setObjectName("sidebarRule")
+        rule.setFixedHeight(1)
+        rule_box = QHBoxLayout()
+        rule_box.setContentsMargins(18, 0, 18, 8)
+        rule_box.addWidget(rule)
+        side_layout.addLayout(rule_box)
+
         self.sidebar = QListWidget()
         self.sidebar.setObjectName("sidebar")
-        self.sidebar.setFixedWidth(162)
-        self.sidebar.setStyleSheet(SIDEBAR_STYLESHEET)
         self.sidebar.setIconSize(QSize(18, 18))
         self.sidebar.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.sidebar.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        side_layout.addWidget(self.sidebar, stretch=1)
 
-        main_layout.addWidget(self.sidebar)
+        version = QLabel(f"v{self._version()}")
+        version.setObjectName("sidebarVersion")
+        version.setContentsMargins(18, 4, 18, 12)
+        side_layout.addWidget(version)
+
+        main_layout.addWidget(side)
 
         # ── Content area ─────────────────────────────────
         content_widget = QWidget()
@@ -94,6 +159,7 @@ class MainDialog(QDialog):
         self.connection_panel = ConnectionPanel(self.iface, self)
         self.postgres_panel = PostgresPanel(self.iface, self)
         self.geoserver_panel = GeoServerPanel(self.iface, self)
+        self.styles_panel = StylesPanel(self.iface, self)
         self.raster_panel = RasterPanel(self.iface, self)
         self.geonetwork_panel = GeoNetworkPanel(self.iface, self)
         self.sync_panel = SyncPanel(self.iface, self)
@@ -104,6 +170,7 @@ class MainDialog(QDialog):
             ("Connection", "nav_connection.svg", self.connection_panel),
             ("Postgres", "nav_upload.svg", self.postgres_panel),
             ("GeoServer", "nav_geoserver.svg", self.geoserver_panel),
+            ("Styles", "nav_styles.svg", self.styles_panel),
             ("Rasters", "nav_raster.svg", self.raster_panel),
             ("GeoNetwork", "nav_geonetwork.svg", self.geonetwork_panel),
             ("Sync", "nav_sync.svg", self.sync_panel),
@@ -131,6 +198,7 @@ class MainDialog(QDialog):
         self.header_sep.setFrameShape(QFrame.HLine)
         self.header_sep.setFrameShadow(QFrame.Plain)
         content_layout.addWidget(self.header_sep)
+        self.inventory_panel.assign_styles_requested.connect(self._assign_from_inventory)
         content_layout.addWidget(self.stack, stretch=1)
 
         main_layout.addWidget(content_widget)
@@ -159,6 +227,10 @@ class MainDialog(QDialog):
         elif hasattr(page, "on_shown"):
             page.on_shown()
 
+    def _assign_from_inventory(self, ws, layers):
+        self._show(self.styles_panel)
+        self.styles_panel.open_assign(ws, layers)
+
     def _show(self, page):
         self.sidebar.setCurrentRow(self._pages.index(page))
 
@@ -173,6 +245,7 @@ class MainDialog(QDialog):
         elif service == GEOSERVER:
             self.geoserver_panel.set_connection(connection)
             self.geonetwork_panel.set_gs_connection(connection)
+            self.styles_panel.set_connection(connection)
             self.sync_panel.set_gs_connection(connection)
             self.inventory_panel.set_gs_connection(connection)
             self.raster_panel.set_gs_connection(connection)

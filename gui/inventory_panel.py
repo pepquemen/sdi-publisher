@@ -19,7 +19,7 @@ the same everywhere. Reading runs in a QgsTask.
 
 import csv
 
-from qgis.PyQt.QtCore import Qt, QSize, QUrl, QRect, QPoint
+from qgis.PyQt.QtCore import Qt, QSize, QUrl, QRect, QPoint, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QBrush, QFont, QKeySequence, QDesktopServices
 from qgis.PyQt.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QButtonGroup,
@@ -272,7 +272,7 @@ def _columns(mode, langs):
             ("Name", 0, lambda r: r["display_name"], None, "both"),
             ("Table", 120, lambda r: r["table"], None, "both"),
             ("Schema", 0, None, lambda r: r["schema"], "export"),
-            ("Geometry", 95, geom, None, "both"),
+            ("Geometry", 120, geom, None, "both"),
             ("SRID", 0, None, lambda r: r["srid"] or "", "export"),
             ("Rows", 60, lambda r: "" if r["approx_rows"] is None else f"{r['approx_rows']:,}".replace(",", "."),
              lambda r: "" if r["approx_rows"] is None else r["approx_rows"], "both"),
@@ -442,6 +442,9 @@ class _InventoryTask(QgsTask):
 
 
 class InventoryPanel(QWidget):
+    #: (workspace, [layer names]) — "Assign a style…" from the context menu
+    assign_styles_requested = pyqtSignal(str, list)
+
     def __init__(self, iface, parent=None):
         super().__init__(parent)
         self.iface = iface
@@ -454,6 +457,8 @@ class InventoryPanel(QWidget):
         self._stale = False
         self._mode = MODE_CHAIN
         self._collapsed = {m: set() for m in MODES}
+        self._widths = {}        # mode -> column widths chosen by the user
+        self._fitted = set()     # modes whose name column was auto-fitted
 
         self._build_header()
         self._build_ui()
@@ -564,6 +569,10 @@ class InventoryPanel(QWidget):
         self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree.setSelectionBehavior(QAbstractItemView.SelectItems)
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.header().setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.header().customContextMenuRequested.connect(self._header_menu)
+        self.tree.header().setSectionsClickable(True)
+        self.tree.header().sectionHandleDoubleClicked.connect(lambda c: self._fit_columns([c]))
         self.tree.setTextElideMode(Qt.ElideRight)
         card_layout.addWidget(self.tree, stretch=1)
         QShortcut(QKeySequence.Copy, self.tree, self._copy_selection,
@@ -672,6 +681,8 @@ class InventoryPanel(QWidget):
                 c["_pg_read"] = data["pg"] is not None
                 c["_gs_read"] = data["gs"] is not None
                 c["_gn_read"] = data["gn"] is not None
+            if self._data is not None:
+                self._save_widths()   # keep the user's column widths across refreshes
             self._data = data
             self._stale = False
             errors = data.get("errors") or []
@@ -713,6 +724,7 @@ class InventoryPanel(QWidget):
         mode = btn.property("mode")
         if mode == self._mode:
             return
+        self._save_widths()
         self._mode = mode
         self._update_filter_options()
         self._render()
@@ -734,9 +746,58 @@ class InventoryPanel(QWidget):
         header = self.tree.header()
         header.setStretchLastSection(True)
         header.setMinimumSectionSize(40)
+        saved = self._widths.get(self._mode)
         for i, col in enumerate(cols):
             header.setSectionResizeMode(i, QHeaderView.Interactive)
-            header.resizeSection(i, col[1] or 210)
+            width = saved[i] if saved and i < len(saved) else (col[1] or 210)
+            header.resizeSection(i, width)
+
+    # ---------------------------------------------------- column widths
+    # Every column can be dragged wider or narrower; double-click a header
+    # divider (or right-click the header) to fit the column to its text.
+    def _save_widths(self):
+        header = self.tree.header()
+        if header.count():
+            self._widths[self._mode] = [header.sectionSize(i) for i in range(header.count())]
+
+    def _content_width(self, column):
+        """Width needed by the widest row text of a column (group rows ignored)."""
+        fm = self.tree.fontMetrics()
+        width = fm.horizontalAdvance(self.tree.headerItem().text(column)) + 24
+        root = self.tree.invisibleRootItem()
+        for gi in range(root.childCount()):
+            group = root.child(gi)
+            for ci in range(group.childCount()):
+                text = group.child(ci).text(column)
+                if text:
+                    width = max(width, fm.horizontalAdvance(text) + 18)
+        if column == 0:
+            width += self.tree.indentation() + 8
+        return width
+
+    def _fit_columns(self, columns=None):
+        header = self.tree.header()
+        for c in columns if columns is not None else range(header.count()):
+            header.resizeSection(c, self._content_width(c))
+
+    def _reset_widths(self):
+        self._widths.pop(self._mode, None)
+        cols = _view_cols(self._mode, self._langs())
+        for i, col in enumerate(cols):
+            self.tree.header().resizeSection(i, col[1] or 210)
+        self._fitted.discard(self._mode)
+        self._render()
+
+    def _header_menu(self, pos):
+        header = self.tree.header()
+        col = header.logicalIndexAt(pos)
+        menu = QMenu(self)
+        if col >= 0:
+            menu.addAction(f"Fit “{self.tree.headerItem().text(col)}” to its text",
+                           lambda: self._fit_columns([col]))
+        menu.addAction("Fit all columns to their text", self._fit_columns)
+        menu.addAction("Reset column widths", self._reset_widths)
+        menu.exec_(header.mapToGlobal(pos))
 
     # ------------------------------------------------------------ rows
     def _rows(self, mode=None):
@@ -840,6 +901,11 @@ class InventoryPanel(QWidget):
                 shown += 1
             group.setExpanded(filtering or name not in self._collapsed[self._mode])
         self.tree.setUpdatesEnabled(True)
+        if shown and self._mode not in self._fitted:
+            # first time a view is shown: make the name column as wide as its
+            # longest name (within reason); the user can drag it further.
+            self._fitted.add(self._mode)
+            self.tree.header().resizeSection(0, max(180, min(self._content_width(0), 480)))
 
         total = len(rows)
         self.footer_label.setText(
@@ -886,7 +952,7 @@ class InventoryPanel(QWidget):
             if r["pg"]:
                 tip.append(f"PostGIS: {r['pg']['schema']}.{r['pg']['table']}")
                 if r["pg"]["comment"]:
-                    tip.append(f"   {first(r['pg']['comment'])}")
+                    tip.append("   " + r["pg"]["comment"].replace("\n", "\n   "))
             if r["gs"]:
                 g = r["gs"]
                 tip.append(f"GeoServer: {g['workspace']}:{g['layer']}  ({_gs_source(g)})")
@@ -912,7 +978,7 @@ class InventoryPanel(QWidget):
             tip.append(_services_tip(r) + ("" if r.get("advertised", True)
                                            else "  ·  not advertised"))
             if r["pg_comment"]:
-                tip.append(f"Table comment: {first(r['pg_comment'])}")
+                tip.append(f"Table comment: {r['pg_comment']}")
             if r["record"]:
                 tip.append(f"Record {r['record']['uuid']} ({_rec_valid(r['record'])})")
             if r.get("translation_gaps"):
@@ -1089,10 +1155,33 @@ class InventoryPanel(QWidget):
                            lambda: self._copy_rows(selected, export=True))
             if data and data[0] == "row":
                 self._row_actions(menu, data[1])
+            targets = self._style_targets(selected)
+            if targets:
+                ws, names = targets
+                menu.addSeparator()
+                menu.addAction(f"Assign a style to {len(names)} layer(s) of {ws}…",
+                               lambda: self.assign_styles_requested.emit(ws, names))
             menu.addSeparator()
         menu.addAction("Expand all", self.tree.expandAll)
         menu.addAction("Collapse all", self.tree.collapseAll)
         menu.exec_(self.tree.viewport().mapToGlobal(pos))
+
+    def _style_targets(self, items):
+        """(workspace, [layers]) of the selected GeoServer layers (first workspace)."""
+        if self._mode not in (MODE_CHAIN, MODE_GS):
+            return None
+        out = {}
+        for it in items:
+            data = it.data(0, Qt.UserRole)
+            if not data or data[0] != "row":
+                continue
+            g = data[1]["gs"] if self._mode == MODE_CHAIN else data[1]
+            if g:
+                out.setdefault(g["workspace"], []).append(g["layer"])
+        if not out:
+            return None
+        ws = sorted(out)[0]
+        return ws, sorted(set(out[ws]))
 
     def _row_actions(self, menu, r):
         m = self._mode
@@ -1193,9 +1282,6 @@ class InventoryPanel(QWidget):
         self.iface.messageBar().pushSuccess(
             "SDI Publisher", f"Inventory exported to Excel ({len(sheets)} sheets).")
 
-
-def first(text, limit=100):
-    return inv.first_line(text, limit)
 
 
 def write_xlsx(path, sheets):

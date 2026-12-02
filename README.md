@@ -23,7 +23,7 @@ module).
 
 ## Current status
 
-Eight-page window sharing the design system of `style-reloader-qgis`:
+Nine-page window sharing the design system of `style-reloader-qgis`:
 
 - **Connection page** — three service blocks (Postgres / GeoServer /
   GeoNetwork). Each has a list of saved named connections, a **Manage…**
@@ -44,6 +44,27 @@ Eight-page window sharing the design system of `style-reloader-qgis`:
   (user-configurable languages) title/abstract metadata. Optional
   translation assistance via a self-hosted LibreTranslate server
   (configured in Preferences, never required).
+- **Styles page** — GeoServer styles in three views:
+  - *Publish* — the styles of the project's layers (exported to SLD by QGIS)
+    and/or `.sld` files go to a workspace, or to global styles, under the
+    name you give them (by default the table code). They can be set on the
+    published layer of the same name, as default or alternative style.
+  - *To QGIS* — a GeoServer style is loaded into layers of the QGIS project.
+    The current QGIS style is kept: the GeoServer one is added to the
+    layer's style manager as `GeoServer: <style>`. Styles that can't fit
+    the layer (a vector style on a raster, a point style on polygons…) are
+    refused or flagged.
+  - *Assign* — styles of one workspace (or global) are set on published
+    layers of the same or another workspace: one style to many layers, or
+    each layer the style with its own name. A style from another workspace
+    is first copied into the layer's workspace (never overwriting a
+    different style with that name). One click checks the layers still on
+    a built-in style; from the Inventory, *Assign a style…* opens this view
+    with the selected layers checked.
+
+  Every view shows a legend preview drawn by GeoServer and writes each
+  result to the log — with QGIS's or GeoServer's own explanation when
+  something fails — and to *View → Panels → Log Messages → SDI Publisher*.
 - **Rasters page** — publishes raster layers of the project, or GeoTIFF
   files added by hand (e.g. from a NAS), to a chosen GeoServer workspace:
   - optional conversion to **Cloud Optimized GeoTIFF** with GDAL
@@ -158,6 +179,7 @@ sdi_publisher/
 │   ├── iso_metadata.py            # ISO 19139 build / read / partial patch (INSPIRE, NEM)
 │   ├── upload_config.py
 │   ├── uploader.py                # GDAL VectorTranslate upload (+ native fallback)
+│   ├── style_tools.py             # SLD export/import, style checks
 │   ├── ide_inventory.py           # Postgres ↔ GeoServer ↔ GeoNetwork (+ rasters) cross-check
 │   ├── raster_tools.py            # COG conversion, raster inspection, Rasters page settings
 │   ├── raster_catalog.py          # PostGIS raster catalog (cataleg_rasters)
@@ -172,6 +194,7 @@ sdi_publisher/
 │   ├── connection_manager_dialog.py  # reusable manage-connections dialog
 │   ├── postgres_panel.py
 │   ├── geoserver_panel.py
+│   ├── styles_panel.py           # Publish / To QGIS / Assign styles
 │   ├── geonetwork_panel.py       # metadata records
 │   ├── metadata_profile_dialog.py
 │   ├── task_helpers.py           # run a function in a QgsTask
@@ -237,6 +260,8 @@ git archive --format=zip --prefix=sdi_publisher/ -o sdi_publisher.zip HEAD
 - [x] Inventory tab (Postgres ↔ GeoServer ↔ GeoNetwork cross-check)
 - [x] Rasters tab: COG conversion, GeoServer upload, PostGIS catalog,
       raster inventory (repository ↔ catalog ↔ GeoServer)
+- [x] Styles page (0.3.0): publish from QGIS layers or .sld files, load into
+      QGIS, assign across workspaces
 - [x] GeoNetwork (0.2.0, replaces GeoNode): ISO 19139 INSPIRE/NEM records
       generated from GeoServer, validation, stale-record detection, chain
       inventory with Excel export
