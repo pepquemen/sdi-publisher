@@ -391,6 +391,9 @@ class SyncPanel(QWidget):
                 if task.isCanceled():
                     break
                 task.setProgress(100.0 * i / len(layers))
+                if not mb.is_iso19139(it["record"]):
+                    out.append((it, f"{mb.record_standard(it['record'])} — not checked"))
+                    continue
                 try:
                     info = mb.collect_auto(gs, it["workspace"], it["layer"])
                     fields = iso.read_record(gn.get_record_xml(it["record"]["uuid"]))
@@ -437,6 +440,10 @@ class SyncPanel(QWidget):
                 if task.isCanceled():
                     break
                 task.setProgress(100.0 * i / len(layers))
+                if not mb.is_iso19139(it["record"]):
+                    out.append((it, False, f"skipped — {mb.record_standard(it['record'])} record "
+                                           "(only ISO 19139 records are updated automatically)"))
+                    continue
                 try:
                     info = mb.collect_auto(gs, it["workspace"], it["layer"])
                     raw = gn.get_record_xml(it["record"]["uuid"])

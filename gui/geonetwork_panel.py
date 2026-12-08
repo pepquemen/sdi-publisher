@@ -24,7 +24,7 @@ from qgis.PyQt.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QComboBox,
     QListWidget, QListWidgetItem, QLineEdit, QPlainTextEdit, QFrame,
     QMessageBox, QScrollArea, QGroupBox, QGridLayout, QCheckBox, QTextEdit,
-    QApplication, QProgressBar
+    QApplication, QProgressBar, QButtonGroup, QStackedWidget
 )
 
 from ..core import iso_metadata as iso
@@ -37,6 +37,7 @@ from .icons import themed_icon
 from .metadata_profile_dialog import MetadataProfileDialog
 from .styles import SUCCESS, WARNING, DANGER
 from .task_helpers import run_task
+from .xml_import_view import XmlImportView
 
 ALL_WS = "All workspaces"
 LANG_LABELS = {"cat": "Català", "spa": "Castellano", "eng": "English",
@@ -101,13 +102,48 @@ class GeoNetworkPanel(QWidget):
         return c
 
     def _build_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(10)
 
         title = QLabel("Metadata")
         title.setProperty("role", "title")
-        layout.addWidget(title)
+        outer.addWidget(title)
+
+        # view switch: Records (form + bulk) | Import XML
+        bar = QHBoxLayout()
+        seg = QFrame()
+        seg.setObjectName("segment")
+        seg_l = QHBoxLayout(seg)
+        seg_l.setContentsMargins(3, 3, 3, 3)
+        seg_l.setSpacing(2)
+        self._views = QButtonGroup(self)
+        for i, (label, icon, tip) in enumerate([
+                ("Records", "nav_geonetwork.svg", "Create and edit records from GeoServer"),
+                ("Import XML", "ic_upload.svg", "Upload ISO 19139 / ISO 19115-3 files")]):
+            b = QPushButton("  " + label)
+            b.setCheckable(True)
+            b.setChecked(i == 0)
+            b.setProperty("segment", "true")
+            b.setIcon(themed_icon(icon))
+            b.setIconSize(QSize(15, 15))
+            b.setToolTip(tip)
+            self._views.addButton(b, i)
+            seg_l.addWidget(b)
+        bar.addWidget(seg)
+        bar.addStretch()
+        outer.addLayout(bar)
+        self.view_stack = QStackedWidget()
+        outer.addWidget(self.view_stack, stretch=1)
+        records = QWidget()
+        layout = QVBoxLayout(records)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        self.view_stack.addWidget(records)
+        self.import_view = XmlImportView(self)
+        self.view_stack.addWidget(self.import_view)
+        self._views.buttonClicked.connect(
+            lambda b: self.view_stack.setCurrentIndex(self._views.id(b)))
         hint = QLabel(
             "ISO 19139 records (INSPIRE or NEM) for the layers published in GeoServer. "
             "Automatic fields are read from GeoServer; complete the rest and save. "
@@ -464,6 +500,8 @@ class GeoNetworkPanel(QWidget):
             info = mb.collect_auto(gs, ws, layer)
             rec = records.get(info["code"])
             fields, xml, change = None, None, None
+            if rec is not None and not mb.is_iso19139(rec):
+                return info, rec, "foreign", rec.get("changeDate")
             if rec is not None and gn is not None:
                 xml = gn.get_record_xml(rec["uuid"])
                 fields = iso.read_record(xml)
@@ -486,6 +524,23 @@ class GeoNetworkPanel(QWidget):
             self._code_of[(ws, layer)] = code
             self.log_msg(f"{ws}:{layer} is published under a name other than its table "
                          f"code; the record is keyed by the table code {code}.", "warn")
+        if fields == "foreign":
+            # an ISO 19115-3 record (e.g. imported from XML): the form only
+            # writes ISO 19139, so it is shown read-only.
+            self._current = {"ws": ws, "layer": layer, "code": code, "info": info,
+                             "md": mb.new_record_md(code, info, self.profile, self.langs),
+                             "uuid_existing": rec.get("uuid"), "change": change,
+                             "record": rec}
+            self._show_status()
+            self.pending_label.setText(
+                f'<span style="color:{WARNING}">This record is '
+                f'{_esc(mb.record_standard(rec))}: edit it in GeoNetwork, or replace it from '
+                "a file on Import XML. The form and the automatic updates only handle "
+                "ISO 19139.</span>")
+            self._set_form_enabled(False)
+            self.open_btn.setEnabled(True)
+            self.validate_btn.setEnabled(True)
+            return
         langs = list(self.langs)
         if fields:
             for l in fields.get("languages") or []:
@@ -614,6 +669,13 @@ class GeoNetworkPanel(QWidget):
         if not self._current or self.gn is None:
             if self.gn is None:
                 QMessageBox.warning(self, "GeoNetwork", "Connect to GeoNetwork first.")
+            return
+        rec = self._current.get("record")
+        if rec and not mb.is_iso19139(rec):
+            QMessageBox.information(self, "GeoNetwork",
+                                    f"This record is {mb.record_standard(rec)}; the form only "
+                                    "writes ISO 19139. Edit it in GeoNetwork or replace it "
+                                    "from a file on Import XML.")
             return
         md = self._form_to_md()
         missing = iso.missing_fields(md)
@@ -775,6 +837,11 @@ class GeoNetworkPanel(QWidget):
                         xml = iso.build_record(md)
                         uuid0 = md["uuid"]
                     else:
+                        if not mb.is_iso19139(rec):
+                            out.append((ws, layer, code, False,
+                                        f"skipped — {mb.record_standard(rec)} record (only "
+                                        "ISO 19139 records are updated automatically)", None))
+                            continue
                         uuid0 = rec["uuid"]
                         raw = gn.get_record_xml(uuid0)
                         fields = iso.read_record(raw)

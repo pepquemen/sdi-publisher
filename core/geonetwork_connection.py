@@ -249,10 +249,38 @@ class GeoNetworkConnection:
         for rep in report.get("report", []) or []:
             failed += int(rep.get("error", 0) or 0)
             total += int(rep.get("total", 0) or 0)
-        return failed == 0, (f"{failed} error(s)" if failed else "valid")
+        if not failed:
+            return True, "valid"
+        details = _validation_messages(report)
+        return False, f"{failed} error(s)" + (": " + " | ".join(details) if details else "")
 
     def record_page_url(self, uuid):
         return f"{self.url}/srv/eng/catalog.search#/metadata/{uuid}"
 
     def record_xml_url(self, uuid):
         return f"{self.api}/records/{uuid}/formatters/xml"
+
+
+def _validation_messages(report, limit=6):
+    """Best-effort list of the failed rules in a GeoNetwork validation report."""
+    out = []
+
+    def walk(node):
+        if len(out) >= limit:
+            return
+        if isinstance(node, dict):
+            if str(node.get("type", "")).lower() == "error":
+                msg = node.get("msg") or node.get("details") or node.get("message") or ""
+                if isinstance(msg, dict):
+                    msg = msg.get("value") or msg.get("$") or ""
+                msg = " ".join(str(msg).split())
+                if msg and msg not in out:
+                    out.append(msg[:200])
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(report)
+    return out

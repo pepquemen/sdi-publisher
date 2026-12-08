@@ -89,8 +89,11 @@ def collect_auto(gs, workspace, layer):
 def new_record_md(code, info, profile, langs, standard=None):
     today = _dt.date.today().isoformat()
     main = langs[0]
+    identifier = profile.identifier_for(code)
     md = {
-        "uuid": str(_uuid.uuid4()),
+        # deterministic: the same code always gets the same UUID, here and in
+        # any other tool that follows the rule (see core/xml_import.py)
+        "uuid": str(_uuid.uuid5(_uuid.NAMESPACE_URL, identifier)),
         "code": code,
         "identifier": profile.identifier_for(code),
         "standard": standard or profile.default_template or "inspire",
@@ -179,7 +182,15 @@ def record_standard(src):
         return "NEM"
     if doc == "iso19139":
         return "ISO 19139" + (" / INSPIRE" if "19115:2003/19139" in std or not std else f" ({std})")
+    if doc.startswith("iso19115-3"):
+        return "ISO 19115-3"
     return doc or std or "?"
+
+
+def is_iso19139(src):
+    """Can the plugin's form / automatic updates handle this record?"""
+    doc = (src or {}).get("documentStandard") or "iso19139"
+    return doc == "iso19139"
 
 
 def record_valid(src):
