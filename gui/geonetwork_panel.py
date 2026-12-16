@@ -382,7 +382,16 @@ class GeoNetworkPanel(QWidget):
     def set_gn_connection(self, conn):
         self.gn = conn
         self._conn_label.setText(conn.summary() if conn else "not connected")
+        self.import_view.group_combo.clear()      # reloaded for this catalogue
+        if self.import_view.isVisible():
+            self.import_view.load_groups()
         self._schedule_refresh()
+
+    def _group(self):
+        """Owner group for new records: the profile's, else the one chosen on Import XML."""
+        from qgis.PyQt.QtCore import QSettings
+        return (str(self.profile.group or "")
+                or QSettings().value("SDIPublisher/xml_import/group", "") or None)
 
     def on_shown(self):
         if not self._layers and self.gs is not None:
@@ -688,6 +697,7 @@ class GeoNetworkPanel(QWidget):
                 return
         c = dict(self._current)
         gn, gs, profile = self.gn, self.gs, self.profile
+        group_id = self._group()
         link = self.link_chk.isChecked()
 
         def work(task):
@@ -698,7 +708,7 @@ class GeoNetworkPanel(QWidget):
                 xml = iso.patch_record(gn.get_record_xml(c["uuid_existing"]), md, part="all")
             else:
                 xml = iso.build_record(md)
-            ok, msg, uuid = gn.put_record_xml(xml, group=profile.group or None,
+            ok, msg, uuid = gn.put_record_xml(xml, group=group_id,
                                               publish=profile.publish_to_all)
             uuid = uuid or md["uuid"]
             res = {"ok": ok, "msg": msg, "uuid": uuid}
@@ -808,6 +818,7 @@ class GeoNetworkPanel(QWidget):
             if r != QMessageBox.Yes:
                 return
         gs, gn, profile = self.gs, self.gn, self.profile
+        group_id = self._group()
         records = dict(self._records)
         langs = list(self.langs)
         template = self.template_combo.currentData()
@@ -847,7 +858,7 @@ class GeoNetworkPanel(QWidget):
                         fields = iso.read_record(raw)
                         md = mb.md_from_record(fields, code, info, profile, langs)
                         xml = iso.patch_record(raw, md, part="auto")
-                    ok, msg, uuid = gn.put_record_xml(xml, group=profile.group or None,
+                    ok, msg, uuid = gn.put_record_xml(xml, group=group_id,
                                                       publish=profile.publish_to_all)
                     uuid = uuid or uuid0
                     if ok and link and info.get("href"):

@@ -15,7 +15,7 @@ from qgis.PyQt.QtGui import QColor, QBrush
 from qgis.PyQt.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QFrame, QCheckBox,
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView, QFileDialog,
-    QTextEdit, QApplication, QMessageBox, QProgressBar
+    QTextEdit, QApplication, QMessageBox, QProgressBar, QComboBox
 )
 
 from ..core import xml_import as xi
@@ -125,6 +125,20 @@ class XmlImportView(QWidget):
         self.validate_chk = QCheckBox("Validate after upload")
         self.validate_chk.setToolTip("Run GeoNetwork's validation on every uploaded record")
         self.validate_chk.setChecked(True)
+        grp = QLabel("Group")
+        grp.setToolTip("GeoNetwork group the records belong to (who can edit them). "
+                       "GeoNetwork needs one to create a record.")
+        orow.addWidget(grp)
+        self.group_combo = QComboBox()
+        self.group_combo.setMinimumWidth(150)
+        self.group_combo.setToolTip(grp.toolTip())
+        orow.addWidget(self.group_combo)
+        self.public_chk = QCheckBox("Public")
+        self.public_chk.setToolTip("Let everyone see new records (records that already "
+                                   "exist keep their own permissions)")
+        self.public_chk.setChecked(QSettings().value(f"{_SETTINGS}/public", False, type=bool))
+        orow.addWidget(self.public_chk)
+        orow.addSpacing(12)
         for w in (self.block_chk, self.link_chk, self.validate_chk):
             orow.addWidget(w)
         orow.addStretch()
@@ -169,6 +183,8 @@ class XmlImportView(QWidget):
         self.check_btn.clicked.connect(self.check)
         self.upload_btn.clicked.connect(self._upload)
         self.block_chk.toggled.connect(self._on_block)
+        self.group_combo.currentIndexChanged.connect(self._on_group)
+        self.public_chk.toggled.connect(lambda on: QSettings().setValue(f"{_SETTINGS}/public", on))
         self.table.currentCellChanged.connect(lambda r, *_: self._show_details(r))
         self.table.itemChanged.connect(lambda *_: self._update_summary())
         copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.log.toPlainText()))
@@ -217,7 +233,45 @@ class XmlImportView(QWidget):
         self._render()
 
     # ------------------------------------------------------------ check
+    # ----------------------------------------------------------- groups
+    def load_groups(self):
+        """Fill the group list from GeoNetwork (groups where the user can edit)."""
+        gn = self.p.gn
+        if gn is None:
+            return
+
+        def done(ok, groups, error):
+            if not ok:
+                self._log(f"Could not read the GeoNetwork groups: {error}", "warn")
+                return
+            remembered = QSettings().value(f"{_SETTINGS}/group", "") or str(self.p.profile.group or "")
+            self.group_combo.blockSignals(True)
+            self.group_combo.clear()
+            self.group_combo.addItem("— choose a group —", "")
+            for gid, name in groups:
+                self.group_combo.addItem(str(name), str(gid))
+            idx = self.group_combo.findData(remembered) if remembered else -1
+            if idx < 0 and len(groups) == 1:
+                idx = 1
+            self.group_combo.setCurrentIndex(max(0, idx))
+            self.group_combo.blockSignals(False)
+            self._update_summary()
+
+        run_task("SDI Publisher — GeoNetwork groups",
+                 lambda t: gn.get_groups(editor_only=True), done)
+
+    def _on_group(self, *_):
+        QSettings().setValue(f"{_SETTINGS}/group", self.group_combo.currentData() or "")
+        self._update_summary()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.group_combo.count() == 0:
+            self.load_groups()
+
     def check(self):
+        if self.group_combo.count() == 0:
+            self.load_groups()
         if self._busy or not self._order:
             return
         gn, gs = self.p.gn, self.p.gs
@@ -449,7 +503,10 @@ class XmlImportView(QWidget):
         self.summary.setText(
             f"{total} file(s) · {len(ready)} checked to upload"
             + (f" ({over} overwrite existing records)" if over else ""))
-        self.upload_btn.setEnabled(bool(ready) and not self._busy)
+        group_ok = bool(self.group_combo.currentData())
+        if ready and not group_ok:
+            self.summary.setText(self.summary.text() + " · choose the GeoNetwork group")
+        self.upload_btn.setEnabled(bool(ready) and group_ok and not self._busy)
 
     # ----------------------------------------------------------- upload
     def _upload(self):
@@ -474,7 +531,11 @@ class XmlImportView(QWidget):
                      + "\n  · ".join(r["info"]["code"] for r in newer[:15]))
         if QMessageBox.question(self, "Import XML", text) != QMessageBox.Yes:
             return
-        profile = self.p.profile
+        group = self.group_combo.currentData()
+        if not group:
+            QMessageBox.warning(self, "Import XML", "Choose the GeoNetwork group first.")
+            return
+        publish = self.public_chk.isChecked()
         link, validate = self.link_chk.isChecked(), self.validate_chk.isChecked()
         jobs = [{"path": r["path"], "fmt": r["info"]["format"], "code": r["info"]["code"],
                  "uuid": r["plan"]["uuid"], "action": r["plan"]["action"],
@@ -494,8 +555,7 @@ class XmlImportView(QWidget):
                         out.append(res)
                         continue
                     xml = xi.set_uuid(open(job["path"], "rb").read(), job["fmt"], job["uuid"])
-                    ok, msg, uuid = gn.put_record_xml(xml, group=profile.group or None,
-                                                      publish=profile.publish_to_all)
+                    ok, msg, uuid = gn.put_record_xml(xml, group=group, publish=publish)
                     uuid = uuid or job["uuid"]
                     res.update(ok=ok, msg=msg, uuid=uuid)
                     if not ok:
