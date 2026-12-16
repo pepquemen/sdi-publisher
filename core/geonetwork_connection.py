@@ -115,13 +115,28 @@ class GeoNetworkConnection:
 
     @staticmethod
     def _http_error(r):
-        text = (r.text or "").strip()
+        """
+        GeoNetwork's reason for a failed call. Its API answers errors as
+        {code, message, description}; every part is kept, and an internal
+        error without a message is named as such (the stack trace is only in
+        the server log).
+        """
+        raw = (r.text or "").strip()
         try:
             data = r.json()
-            text = data.get("description") or data.get("message") or text
         except ValueError:
-            pass
-        return f"HTTP {r.status_code}: {str(text)[:400]}"
+            data = None
+        if not isinstance(data, dict):
+            return f"HTTP {r.status_code}: {raw[:400] or '(empty answer)'}"
+        code = str(data.get("code") or "")
+        parts = [str(data.get(k)) for k in ("message", "description")
+                 if data.get(k) not in (None, "", "null")]
+        text = " — ".join(dict.fromkeys(parts))
+        if not text:
+            text = ("GeoNetwork failed internally without saying why (an exception with no "
+                    "message; the cause is in the GeoNetwork server log)"
+                    if code in ("", "runtime_exception") else raw[:300])
+        return f"HTTP {r.status_code} {code}: {text[:400]}".replace(" :", ":")
 
     # ------------------------------------------------------------- test
     def test(self):
@@ -153,16 +168,32 @@ class GeoNetworkConnection:
         except Exception:
             return None
 
-    def get_groups(self):
-        """[(id, name)] of the catalogue groups (for the owner group)."""
-        r = self._request("GET", "/groups")
-        if r.status_code != 200:
-            return []
+    def get_groups(self, editor_only=False):
+        """
+        [(id, name)] of the catalogue groups a record can belong to. With
+        editor_only, only those where this user may create records (falls
+        back to every group if the catalogue doesn't filter).
+        """
+        rows = None
+        if editor_only:
+            r = self._request("GET", "/groups",
+                              params={"profile": "Editor", "withReservedGroup": "false"})
+            if r.status_code == 200:
+                rows = r.json() or []
+        if not rows:
+            r = self._request("GET", "/groups")
+            if r.status_code != 200:
+                return []
+            rows = r.json() or []
         out = []
-        for g in r.json() or []:
-            if g.get("name") not in ("all", "intranet", "guest"):
-                out.append((g.get("id"), g.get("name")))
-        return out
+        for g in rows:
+            if g.get("name") not in ("all", "intranet", "guest") and g.get("id") is not None:
+                label = g.get("label") or {}
+                name = g.get("name")
+                if isinstance(label, dict):
+                    name = label.get("cat") or label.get("eng") or name
+                out.append((g.get("id"), name))
+        return sorted(out, key=lambda x: str(x[1]).lower())
 
     # ----------------------------------------------------------- search
     def search_records(self, page_size=500, max_records=10000):
@@ -237,22 +268,26 @@ class GeoNetworkConnection:
         return True, "", uuid
 
     def validate(self, uuid):
-        """Run GeoNetwork's validation (XSD + schematrons). Returns (ok, summary)."""
-        r = self._request("PUT", f"/records/{_seg(uuid)}/validate/internal")
+        """
+        Run GeoNetwork's validation (XSD + required schematrons) on the stored
+        record; GeoNetwork saves the result as the record's validation status.
+        Returns (ok, summary).
+        """
+        # Not /records/{uuid}/validate/internal: that one validates the copy open
+        # in a web-editor session and answers 404 resource_not_found otherwise.
+        r = self._request("PUT", "/records/validate", params={"uuids": uuid})
         if r.status_code not in (200, 201):
             return False, self._http_error(r)
         try:
             report = r.json() or {}
         except ValueError:
             return True, ""
-        failed, total = 0, 0
-        for rep in report.get("report", []) or []:
-            failed += int(rep.get("error", 0) or 0)
-            total += int(rep.get("total", 0) or 0)
-        if not failed:
+        if not report.get("numberOfRecordsProcessed"):
+            return False, "not validated: record not found or not editable by this user"
+        if not report.get("numberOfInvalidRecords"):
             return True, "valid"
         details = _validation_messages(report)
-        return False, f"{failed} error(s)" + (": " + " | ".join(details) if details else "")
+        return False, f"{len(details)} error(s)" + (": " + " | ".join(details[:6]) if details else "")
 
     def record_page_url(self, uuid):
         return f"{self.url}/srv/eng/catalog.search#/metadata/{uuid}"
@@ -261,26 +296,15 @@ class GeoNetworkConnection:
         return f"{self.api}/records/{uuid}/formatters/xml"
 
 
-def _validation_messages(report, limit=6):
-    """Best-effort list of the failed rules in a GeoNetwork validation report."""
+def _validation_messages(report):
+    """
+    Failed rules of a PUT /records/validate report, as "schematron: message".
+    Shape: {"validationErrors": {id: [{"schematron", "messages": {pattern: [msg]}}]}}
+    """
     out = []
-
-    def walk(node):
-        if len(out) >= limit:
-            return
-        if isinstance(node, dict):
-            if str(node.get("type", "")).lower() == "error":
-                msg = node.get("msg") or node.get("details") or node.get("message") or ""
-                if isinstance(msg, dict):
-                    msg = msg.get("value") or msg.get("$") or ""
-                msg = " ".join(str(msg).split())
-                if msg and msg not in out:
-                    out.append(msg[:200])
-            for v in node.values():
-                walk(v)
-        elif isinstance(node, list):
-            for v in node:
-                walk(v)
-
-    walk(report)
+    for reports in (report.get("validationErrors") or {}).values():
+        for rep in reports or []:
+            for msgs in (rep.get("messages") or {}).values():
+                for msg in msgs or []:
+                    out.append(f"{rep.get('schematron')}: {' '.join(str(msg).split())[:200]}")
     return out
