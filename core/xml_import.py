@@ -140,7 +140,8 @@ def inspect(xml, file_name, namespace="", langs2=None):
     langs2 = langs2 or ["ca", "es", "en"]
     info = {"file": file_name, "format": None, "uuid": "", "identifier": "", "code": "",
             "code_source": "", "title": {}, "main_language": "", "languages": [],
-            "date_stamp": "", "standard_name": "", "wms": [], "checks": [], "missing": []}
+            "date_stamp": "", "standard_name": "", "wms": [], "checks": [], "missing": [],
+            "service": False}
     checks = info["checks"]
     stem = os.path.splitext(os.path.basename(file_name))[0]
     try:
@@ -162,6 +163,7 @@ def inspect(xml, file_name, namespace="", langs2=None):
         info["date_stamp"] = _text(_kid(root, "dateStamp"))
         info["standard_name"] = _text(_kid(root, "metadataStandardName"))
         contact = _kid(root, "contact")
+        info["service"] = _code_value(_kid(root, "hierarchyLevel")) == "service"
     else:
         info["uuid"] = _text(_path(root, "metadataIdentifier", "MD_Identifier", "code"))
         main = _code_value(_path(root, "defaultLocale", "PT_Locale", "language")).lower()
@@ -171,6 +173,7 @@ def inspect(xml, file_name, namespace="", langs2=None):
         info["date_stamp"] = max([s for s in stamps if s] or [""])
         info["standard_name"] = _text(_path(root, "metadataStandard", "CI_Citation", "title"))
         contact = _kid(root, "contact")
+        info["service"] = _code_value(_path(root, "metadataScope", "MD_MetadataScope", "resourceScope")) == "service"
     info["main_language"] = main
     info["languages"] = [main] + [l for l in locales.values() if l and l != main] if main \
         else list(locales.values())
@@ -219,6 +222,9 @@ def inspect(xml, file_name, namespace="", langs2=None):
 
     # --- mandatory elements (INSPIRE TG 2.0 / NEM) ----------------------
     nem = "NEM" in info["standard_name"].upper()
+    # Service records (INSPIRE TG 2.0, services): no topic category, INSPIRE theme, resource
+    # language or lineage, but a spatial data service type.
+    service = info["service"]
     missing = info["missing"]
 
     def need(ok, label):
@@ -234,9 +240,12 @@ def inspect(xml, file_name, namespace="", langs2=None):
     need(ident_code, "resource identifier")
     if di is not None:
         need(_all(cit, "CI_Date"), "reference date (creation / publication / revision)")
-        need(_all(di, "topicCategory"), "topic category")
+        if service:
+            need(_all(di, "serviceType"), "spatial data service type")
+        else:
+            need(_all(di, "topicCategory"), "topic category")
         need(_all(di, "keyword"), "keyword")
-        if not nem:
+        if not nem and not service:
             themes = any("inspire" in _text(_kid(k, "thesaurusName")).lower() or
                          any("inspire.ec.europa.eu/theme" in (a.get("{http://www.w3.org/1999/xlink}href") or "")
                              for a in _all(k, "Anchor"))
@@ -246,11 +255,12 @@ def inspect(xml, file_name, namespace="", langs2=None):
         need(_all(di, "resourceConstraints"), "conditions for access and use")
         need(any(_all(p, "electronicMailAddress") for p in _kids(di, "pointOfContact")),
              "responsible party (resource point of contact with e-mail)")
-        if fmt == ISO19139:
+        if fmt == ISO19139 and not service:
             need(_kids(di, "language"), "resource language")
     else:
         missing.append("identification info (the whole resource description)")
-    need(_all(root, "LI_Lineage"), "lineage")
+    if not service:
+        need(_all(root, "LI_Lineage"), "lineage")
     if not nem:
         need(_all(root, "DQ_ConformanceResult"), "conformity (Reg. 1089/2010)")
 
@@ -282,7 +292,9 @@ def resolve(info, existing, uuid_owner, layer, namespace):
     plan = {"action": None, "uuid": "", "layer": layer, "existing": existing}
     if not info["format"] or not code:
         return plan
-    if layer is None:
+    if info.get("service"):
+        pass  # a service describes a whole WMS, not one GeoServer layer
+    elif layer is None:
         checks.append((WARN, f"no GeoServer layer named '{code}'"))
     elif info["wms"] and not any(n.split(":")[-1] == layer[1] for n in info["wms"] if n):
         checks.append((WARN, "its WMS link names " + ", ".join(n for n in info["wms"] if n)
